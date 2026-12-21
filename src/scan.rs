@@ -639,6 +639,10 @@ pub struct SteamUserdataIndex {
     /// `root.path().globbable()` for each configured root, in order.
     root_globbables: Vec<String>,
     manifest_dir_globbable: String,
+    /// The inputs of the precomputed globbables, so a scan only uses them for
+    /// the same roots and manifest dir.
+    root_paths: Vec<StrictPath>,
+    manifest_dir: StrictPath,
 }
 
 #[derive(Debug, Default)]
@@ -674,7 +678,19 @@ impl SteamUserdataIndex {
             roots: root_ids,
             root_globbables,
             manifest_dir_globbable,
+            root_paths: roots.iter().map(|x| x.path().clone()).collect(),
+            manifest_dir: manifest_dir.clone(),
         }
+    }
+
+    fn precomputed_for(&self, roots: &[Root], manifest_dir: &StrictPath) -> bool {
+        self.manifest_dir == *manifest_dir
+            && self.root_paths.len() == roots.len()
+            && self
+                .root_paths
+                .iter()
+                .zip(roots)
+                .all(|(path, root)| path == root.path())
     }
 
     fn scan_userdata(root_globbable: &str, manifest_dir_globbable: &str) -> Option<UserdataIds> {
@@ -898,8 +914,8 @@ pub fn scan_game_for_backup_with_steam_index(
     let dummy_root = Root::new(SKIP, Store::Other);
     let mut prefix_roots: Vec<Root> = Vec::new();
 
-    // Precomputed globbables are only valid for the exact same roots slice.
-    let precomputed = steam_index.filter(|x| x.root_globbables.len() == roots.len());
+    // Precomputed globbables are only valid for the exact same roots and manifest dir.
+    let precomputed = steam_index.filter(|x| x.precomputed_for(roots, manifest_dir));
     let computed_manifest_dir_globbable;
     let manifest_dir_globbable: &str = match precomputed {
         Some(index) => &index.manifest_dir_globbable,
@@ -4191,6 +4207,16 @@ mod tests {
         // A different roots slice must fall back to computing globbables locally.
         let subset = &roots[1..];
         assert_eq!(run(subset, None), run(subset, Some(&index)));
+        // So must a different slice of the same length.
+        let mut reversed = roots.clone();
+        reversed.reverse();
+        assert_ne!(reversed, *roots);
+        assert!(!index.precomputed_for(&reversed, &manifest_dir));
+        assert_eq!(run(&reversed, None), run(&reversed, Some(&index)));
+        // And an index built for another manifest dir.
+        let other_index = SteamUserdataIndex::new(roots, &StrictPath::new(format!("{}/tests", repo())));
+        assert!(!other_index.precomputed_for(roots, &manifest_dir));
+        assert_eq!(run(roots, None), run(roots, Some(&other_index)));
     }
 
     #[test]
