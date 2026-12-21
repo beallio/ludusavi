@@ -2532,6 +2532,7 @@ secondary-game:
     }
 
     /// A replacement file has a new inode.
+    #[cfg(unix)]
     fn replace_with_new_file(path: &StrictPath, content: &str) {
         let target = path.as_std_path_buf().unwrap();
         let tmp = target.with_file_name("replacement.yaml");
