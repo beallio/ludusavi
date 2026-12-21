@@ -636,6 +636,9 @@ fn parse_paths_with(
 pub struct SteamUserdataIndex {
     /// Keyed by `root.path().globbable()`.
     roots: HashMap<String, RootIds>,
+    /// `root.path().globbable()` for each configured root, in order.
+    root_globbables: Vec<String>,
+    manifest_dir_globbable: String,
 }
 
 #[derive(Debug, Default)]
@@ -655,19 +658,23 @@ struct UserdataIds {
 impl SteamUserdataIndex {
     pub fn new(roots: &[Root], manifest_dir: &StrictPath) -> Self {
         let manifest_dir_globbable = manifest_dir.globbable();
-        let mut index = Self::default();
-        for root in roots {
+        let root_globbables: Vec<String> = roots.iter().map(|x| x.path().globbable()).collect();
+        let mut root_ids = HashMap::new();
+        for (root, root_globbable) in roots.iter().zip(&root_globbables) {
             if root.store() != Store::Steam || root.path().raw().trim().is_empty() {
                 continue;
             }
-            let root_globbable = root.path().globbable();
             let ids = RootIds {
-                userdata: Self::scan_userdata(&root_globbable, &manifest_dir_globbable),
-                compatdata: Self::scan_compatdata(&root_globbable, &manifest_dir_globbable),
+                userdata: Self::scan_userdata(root_globbable, &manifest_dir_globbable),
+                compatdata: Self::scan_compatdata(root_globbable, &manifest_dir_globbable),
             };
-            index.roots.insert(root_globbable, ids);
+            root_ids.insert(root_globbable.clone(), ids);
         }
-        index
+        Self {
+            roots: root_ids,
+            root_globbables,
+            manifest_dir_globbable,
+        }
     }
 
     fn scan_userdata(root_globbable: &str, manifest_dir_globbable: &str) -> Option<UserdataIds> {
@@ -888,11 +895,19 @@ pub fn scan_game_for_backup_with_steam_index(
     // their tags.
     let mut path_tags = HashMap::<StrictPath, BTreeSet<Tag>>::new();
 
-    // Add a dummy root for checking paths without `<root>`.
-    let mut roots_to_check: Vec<Root> = vec![Root::new(SKIP, Store::Other)];
-    roots_to_check.extend(roots.iter().cloned());
+    let dummy_root = Root::new(SKIP, Store::Other);
+    let mut prefix_roots: Vec<Root> = Vec::new();
 
-    let manifest_dir_globbable = manifest_dir.globbable();
+    // Precomputed globbables are only valid for the exact same roots slice.
+    let precomputed = steam_index.filter(|x| x.root_globbables.len() == roots.len());
+    let computed_manifest_dir_globbable;
+    let manifest_dir_globbable: &str = match precomputed {
+        Some(index) => &index.manifest_dir_globbable,
+        None => {
+            computed_manifest_dir_globbable = manifest_dir.globbable();
+            &computed_manifest_dir_globbable
+        }
+    };
     let all_ids = game.all_ids();
     let steam_shortcut = steam_shortcuts.get(name);
 
@@ -901,7 +916,7 @@ pub fn scan_game_for_backup_with_steam_index(
             continue;
         }
         scan_game_for_backup_add_prefix(
-            &mut roots_to_check,
+            &mut prefix_roots,
             &mut paths_to_check,
             &StrictPath::new(wp),
             !game.registry.is_empty(),
@@ -911,14 +926,14 @@ pub fn scan_game_for_backup_with_steam_index(
         // We can add this for Wine prefixes from the CLI because they're
         // typically going to be used for only one or a few games at a time.
         // For other Wine roots, it would trigger for every game.
-        scan_game_for_backup_add_prefix(&mut roots_to_check, &mut paths_to_check, wp, !game.registry.is_empty());
+        scan_game_for_backup_add_prefix(&mut prefix_roots, &mut paths_to_check, wp, !game.registry.is_empty());
     }
     for root in roots {
         for game_info in launchers.get_game(root, name) {
             for candidate in game_info.prefix_candidates() {
                 if game_info.prefix.as_ref() == Some(&candidate) || candidate.exists() {
                     scan_game_for_backup_add_prefix(
-                        &mut roots_to_check,
+                        &mut prefix_roots,
                         &mut paths_to_check,
                         &candidate,
                         !game.registry.is_empty(),
@@ -928,13 +943,33 @@ pub fn scan_game_for_backup_with_steam_index(
         }
     }
 
-    for root in roots_to_check {
+    let mut roots_to_check: Vec<(&Root, Option<&str>)> = Vec::with_capacity(1 + roots.len() + prefix_roots.len());
+    roots_to_check.push((&dummy_root, None));
+    match precomputed {
+        Some(index) => roots_to_check.extend(
+            roots
+                .iter()
+                .zip(&index.root_globbables)
+                .map(|(root, globbable)| (root, Some(globbable.as_str()))),
+        ),
+        None => roots_to_check.extend(roots.iter().map(|root| (root, None))),
+    }
+    roots_to_check.extend(prefix_roots.iter().map(|root| (root, None)));
+
+    for (root, root_globbable) in roots_to_check {
         log::trace!("[{name}] adding candidates from root: {:?}", root,);
         if root.path().raw().trim().is_empty() {
             continue;
         }
-        let root_globbable = root.path().globbable();
-        let paths_root_globbable = (!root.is_game_specific()).then_some(root_globbable.as_str());
+        let computed_root_globbable;
+        let root_globbable: &str = match root_globbable {
+            Some(x) => x,
+            None => {
+                computed_root_globbable = root.path().globbable();
+                &computed_root_globbable
+            }
+        };
+        let paths_root_globbable = (!root.is_game_specific()).then_some(root_globbable);
 
         for (raw_path, path_data) in &game.files {
             log::trace!("[{name}] parsing candidates from: {}", raw_path);
@@ -945,7 +980,7 @@ pub fn scan_game_for_backup_with_steam_index(
             // Duplicates are fine: `paths_to_check` dedupes the survivors of the
             // compatdata filter, so most candidates are never hashed.
             let mut candidates = Vec::new();
-            let mut launcher_entries = launchers.get_game(&root, name).peekable();
+            let mut launcher_entries = launchers.get_game(root, name).peekable();
 
             if launcher_entries.peek().is_none() {
                 let platform = Os::HOST;
@@ -957,7 +992,7 @@ pub fn scan_game_for_backup_with_steam_index(
                     candidates.extend(parse_paths_with(
                         raw_path,
                         path_data,
-                        &root,
+                        root,
                         Some(install_dir),
                         full_install_dir,
                         &all_ids,
@@ -976,7 +1011,7 @@ pub fn scan_game_for_backup_with_steam_index(
                     candidates.extend(parse_paths_with(
                         raw_path,
                         path_data,
-                        &root,
+                        root,
                         install_dir.as_ref(),
                         full_install_dir,
                         &all_ids,
@@ -991,11 +1026,11 @@ pub fn scan_game_for_backup_with_steam_index(
                 log::trace!("[{name}] parsed candidate: {candidate:?}");
                 if root.store() == Store::Steam
                     && let Some(index) = steam_index
-                    && !index.may_have_compatdata_path(&root_globbable, &candidate)
+                    && !index.may_have_compatdata_path(root_globbable, &candidate)
                 {
                     continue;
                 }
-                let candidate = StrictPath::relative(candidate, Some(manifest_dir_globbable.clone()));
+                let candidate = StrictPath::relative(candidate, Some(manifest_dir_globbable));
                 if !path_data.tags.is_empty() {
                     path_tags
                         .entry(candidate.clone())
@@ -1008,34 +1043,33 @@ pub fn scan_game_for_backup_with_steam_index(
         if root.store() == Store::Steam {
             for id in all_ids.steam(steam_shortcut.map(|x| x.id)) {
                 // Cloud saves:
-                if steam_index.is_none_or(|x| x.may_have(&root_globbable, id, false)) {
+                if steam_index.is_none_or(|x| x.may_have(root_globbable, id, false)) {
                     paths_to_check.insert((
                         StrictPath::relative(
                             format!("{}/userdata/*/{}/remote/", root_globbable, id),
-                            Some(manifest_dir_globbable.clone()),
+                            Some(manifest_dir_globbable),
                         ),
                         None,
                     ));
                 }
 
                 // Screenshots:
-                if !filter.exclude_store_screenshots
-                    && steam_index.is_none_or(|x| x.may_have(&root_globbable, id, true))
+                if !filter.exclude_store_screenshots && steam_index.is_none_or(|x| x.may_have(root_globbable, id, true))
                 {
                     paths_to_check.insert((
                         StrictPath::relative(
                             format!("{}/userdata/*/760/remote/{}/screenshots/*.*", root_globbable, id),
-                            Some(manifest_dir_globbable.clone()),
+                            Some(manifest_dir_globbable),
                         ),
                         None,
                     ));
                 }
 
                 // Registry:
-                if !game.registry.is_empty() && steam_index.is_none_or(|x| x.may_have_compatdata(&root_globbable, id)) {
+                if !game.registry.is_empty() && steam_index.is_none_or(|x| x.may_have_compatdata(root_globbable, id)) {
                     let prefix = format!("{}/{}", root_globbable, steam::compatdata_subpath(id));
                     paths_to_check.insert((
-                        StrictPath::relative(format!("{prefix}/*.reg"), Some(manifest_dir_globbable.clone())),
+                        StrictPath::relative(format!("{prefix}/*.reg"), Some(manifest_dir_globbable)),
                         None,
                     ));
                 }
@@ -4123,6 +4157,40 @@ mod tests {
             velcro::hash_set![cloud_key, shot_key],
             scan_no_reg.found_files.keys().cloned().collect()
         );
+    }
+
+    #[test]
+    fn precomputed_globbables_match_local_scan() {
+        let config = config();
+        let manifest = manifest();
+        let manifest_dir = StrictPath::new(repo());
+        let roots = &config.roots;
+        let launchers = Launchers::scan_dirs(roots, &manifest, &["game1".to_string()]);
+        let index = SteamUserdataIndex::new(roots, &manifest_dir);
+        let run = |roots: &[Root], index: Option<&SteamUserdataIndex>| {
+            scan_game_for_backup_with_steam_index(
+                &manifest.0["game1"],
+                "game1",
+                roots,
+                &manifest_dir,
+                &launchers,
+                &BackupFilter::default(),
+                None,
+                &ToggledPaths::default(),
+                &ToggledRegistry::default(),
+                None,
+                &[],
+                false,
+                &Default::default(),
+                ONLY_CONSTRUCTIVE,
+                index,
+            )
+        };
+
+        assert_eq!(run(roots, None), run(roots, Some(&index)));
+        // A different roots slice must fall back to computing globbables locally.
+        let subset = &roots[1..];
+        assert_eq!(run(subset, None), run(subset, Some(&index)));
     }
 
     #[test]
