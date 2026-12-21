@@ -34,8 +34,9 @@ use crate::{
         manifest::Manifest,
     },
     scan::{
-        BackupId, DuplicateDetector, Launchers, OperationStepDecision, ScanKind, SteamShortcuts, TitleFinder,
-        TitleQuery, layout::BackupLayout, prepare_backup_target, scan_game_for_backup_with_cache, semantic,
+        BackupId, DuplicateDetector, Launchers, OperationStepDecision, ScanKind, SteamShortcuts, SteamUserdataIndex,
+        TitleFinder, TitleQuery, layout::BackupLayout, prepare_backup_target, scan_game_for_backup_with_cache,
+        semantic,
     },
     watch, wrap,
 };
@@ -325,6 +326,7 @@ fn run_inner(
             let toggled_paths = config.backup.toggled_paths.clone();
             let toggled_registry = config.backup.toggled_registry.clone();
             let steam_shortcuts = SteamShortcuts::scan(&title_finder);
+            let steam_userdata_index = SteamUserdataIndex::new(&roots, &app_dir());
             let prefix_candidates =
                 semantic::PrefixCandidates::new(&config, &manifest, &roots, &launchers, &steam_shortcuts, &games);
 
@@ -429,6 +431,7 @@ fn run_inner(
                     &steam_shortcuts,
                     config.backup.only_constructive,
                     &glob_cache,
+                    Some(&steam_userdata_index),
                 );
                 let ignored = !&config.is_game_enabled_for_backup(name) && !games_specified && !include_disabled;
                 let decision = if ignored {
