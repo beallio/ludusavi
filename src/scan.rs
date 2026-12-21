@@ -167,6 +167,7 @@ pub fn parse_paths(
     steam_shortcut: Option<&SteamShortcut>,
     platform: Os,
 ) -> HashSet<(StrictPath, bool)> {
+    let manifest_dir_globbable = manifest_dir.globbable();
     parse_paths_with(
         path,
         data,
@@ -174,11 +175,13 @@ pub fn parse_paths(
         install_dir,
         full_install_dir,
         ids,
-        &manifest_dir.globbable(),
         None,
         steam_shortcut,
         platform,
     )
+    .into_iter()
+    .map(|(p, c)| (StrictPath::relative(p, Some(manifest_dir_globbable.clone())), c))
+    .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -189,27 +192,28 @@ fn parse_paths_with(
     install_dir: Option<impl AsRef<str>>,
     full_install_dir: Option<&StrictPath>,
     ids: &IdSet,
-    manifest_dir_globbable: &str,
     root_globbable: Option<&str>,
     steam_shortcut: Option<&SteamShortcut>,
     platform: Os,
-) -> HashSet<(StrictPath, bool)> {
+) -> Vec<(String, bool)> {
     use crate::resource::manifest::placeholder as p;
 
     const DRIVE_C: &str = "C:";
     const STORE_USER_ID_WILDCARD_PREFIX: &str = concat!("*", "<storeUserId>");
     const STORE_USER_ID_WILDCARD_SUFFIX: &str = concat!("<storeUserId>", "*");
 
-    let mut paths = HashSet::new();
+    // A `Vec`, not a set: callers dedupe, and hashing every candidate here and
+    // again in the caller was a measurable share of a full scan.
+    let mut paths = Vec::new();
 
     macro_rules! add_path {
         ($path:expr) => {
-            paths.insert(($path, platform.is_case_sensitive()))
+            paths.push(($path, platform.is_case_sensitive()))
         };
     }
     macro_rules! add_path_insensitive {
         ($path:expr) => {
-            paths.insert(($path, false))
+            paths.push(($path, false))
         };
     }
 
@@ -540,7 +544,7 @@ fn parse_paths_with(
         static VIRTUALIZED: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r#"^C:[\\/](Program Files|Program Files \(x86\)|Windows|ProgramData)[\\/]"#).unwrap()
         });
-        let expanded: HashSet<_> = paths
+        let expanded: Vec<_> = paths
             .iter()
             .filter_map(
                 |(p, c)| match VIRTUALIZED.replace(p, format!("{}/VirtualStore/${{1}}/", data_local_dir)) {
@@ -588,27 +592,27 @@ fn parse_paths_with(
         }
     }
 
-    let paths = if path.contains(p::STORE_GAME_ID) {
-        let mut expanded = HashSet::new();
+    let mut paths = if path.contains(p::STORE_GAME_ID) {
+        let mut expanded = Vec::new();
 
         for (p, c) in paths {
             match root.store() {
                 Store::Gog => {
                     for id in ids.gog() {
                         let p = rep_with(Cow::Borrowed(p.as_str()), p::STORE_GAME_ID, || id.to_string());
-                        expanded.insert((p.into_owned(), c));
+                        expanded.push((p.into_owned(), c));
                     }
                 }
                 Store::Lutris => {
                     if let Some(id) = ids.lutris.as_ref() {
                         let p = rep(Cow::Borrowed(p.as_str()), p::STORE_GAME_ID, id);
-                        expanded.insert((p.into_owned(), c));
+                        expanded.push((p.into_owned(), c));
                     }
                 }
                 Store::Steam => {
                     for id in ids.steam(steam_shortcut.map(|x| x.id)) {
                         let p = rep_with(Cow::Borrowed(p.as_str()), p::STORE_GAME_ID, || id.to_string());
-                        expanded.insert((p.into_owned(), c));
+                        expanded.push((p.into_owned(), c));
                     }
                 }
                 _ => continue,
@@ -620,12 +624,9 @@ fn parse_paths_with(
         paths
     };
 
+    // This excludes `SKIP` and any other unmatched placeholders.
+    paths.retain(|(p, _)| !p.contains('<'));
     paths
-        .into_iter()
-        // This excludes `SKIP` and any other unmatched placeholders.
-        .filter(|(p, _)| !p.contains('<'))
-        .map(|(p, c)| (StrictPath::relative(p, Some(manifest_dir_globbable.to_owned())), c))
-        .collect()
 }
 
 /// Per-command index of the Steam `userdata` and `steamapps/compatdata`
@@ -941,7 +942,9 @@ pub fn scan_game_for_backup_with_steam_index(
                 continue;
             }
 
-            let mut candidates = HashSet::new();
+            // Duplicates are fine: `paths_to_check` dedupes the survivors of the
+            // compatdata filter, so most candidates are never hashed.
+            let mut candidates = Vec::new();
             let mut launcher_entries = launchers.get_game(&root, name).peekable();
 
             if launcher_entries.peek().is_none() {
@@ -958,7 +961,6 @@ pub fn scan_game_for_backup_with_steam_index(
                         Some(install_dir),
                         full_install_dir,
                         &all_ids,
-                        &manifest_dir_globbable,
                         paths_root_globbable,
                         steam_shortcut,
                         platform,
@@ -978,7 +980,6 @@ pub fn scan_game_for_backup_with_steam_index(
                         install_dir.as_ref(),
                         full_install_dir,
                         &all_ids,
-                        &manifest_dir_globbable,
                         paths_root_globbable,
                         steam_shortcut,
                         platform,
@@ -990,10 +991,11 @@ pub fn scan_game_for_backup_with_steam_index(
                 log::trace!("[{name}] parsed candidate: {candidate:?}");
                 if root.store() == Store::Steam
                     && let Some(index) = steam_index
-                    && !index.may_have_compatdata_path(&root_globbable, candidate.raw())
+                    && !index.may_have_compatdata_path(&root_globbable, &candidate)
                 {
                     continue;
                 }
+                let candidate = StrictPath::relative(candidate, Some(manifest_dir_globbable.clone()));
                 if !path_data.tags.is_empty() {
                     path_tags
                         .entry(candidate.clone())
