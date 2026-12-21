@@ -31,7 +31,7 @@ pub use self::{
 };
 
 use crate::{
-    path::{CommonPath, StrictPath},
+    path::{CommonPath, GlobCache, StrictPath},
     prelude::{Error, SKIP, filter_map_walkdir},
     resource::{
         config::{
@@ -553,6 +553,78 @@ pub fn parse_paths(
         .collect()
 }
 
+/// `install_dir` can only reach the output through `<game>`/`<base>` or a game-specific root's `<game>`.
+fn parse_paths_ignores_install_dir(raw_path: &str, root: &Root) -> bool {
+    use crate::resource::manifest::placeholder as p;
+
+    !raw_path.contains(p::GAME) && !raw_path.contains(p::BASE) && !root.is_game_specific()
+}
+
+fn parse_paths_for_install_dirs(
+    raw_path: &str,
+    path_data: &GameFileEntry,
+    root: &Root,
+    name: &str,
+    game: &Game,
+    all_ids: &IdSet,
+    manifest_dir: &StrictPath,
+    steam_shortcut: Option<&SteamShortcut>,
+) -> HashSet<(StrictPath, bool)> {
+    let mut candidates = HashSet::new();
+    let install_dirs = std::iter::once(name).chain(game.install_dir.keys().map(|k| k.as_ref()));
+    for install_dir in install_dirs {
+        log::trace!("[{name}] parsing candidates with install dir: {}", install_dir);
+        candidates.extend(parse_paths(
+            raw_path,
+            path_data,
+            root,
+            Some(install_dir),
+            None,
+            all_ids,
+            manifest_dir,
+            steam_shortcut,
+            Os::HOST,
+        ));
+    }
+    candidates
+}
+
+fn parse_paths_candidates(
+    raw_path: &str,
+    path_data: &GameFileEntry,
+    root: &Root,
+    name: &str,
+    game: &Game,
+    all_ids: &IdSet,
+    manifest_dir: &StrictPath,
+    steam_shortcut: Option<&SteamShortcut>,
+) -> HashSet<(StrictPath, bool)> {
+    if parse_paths_ignores_install_dir(raw_path, root) {
+        parse_paths(
+            raw_path,
+            path_data,
+            root,
+            Some(name),
+            None,
+            all_ids,
+            manifest_dir,
+            steam_shortcut,
+            Os::HOST,
+        )
+    } else {
+        parse_paths_for_install_dirs(
+            raw_path,
+            path_data,
+            root,
+            name,
+            game,
+            all_ids,
+            manifest_dir,
+            steam_shortcut,
+        )
+    }
+}
+
 pub fn scan_game_for_backup(
     game: &Game,
     name: &str,
@@ -568,6 +640,42 @@ pub fn scan_game_for_backup(
     reverse_redirects_on_restore: bool,
     steam_shortcuts: &SteamShortcuts,
     only_constructive_backups: bool,
+) -> ScanInfo {
+    scan_game_for_backup_with_cache(
+        game,
+        name,
+        roots,
+        manifest_dir,
+        launchers,
+        filter,
+        wine_prefix,
+        ignored_paths,
+        ignored_registry,
+        previous,
+        redirects,
+        reverse_redirects_on_restore,
+        steam_shortcuts,
+        only_constructive_backups,
+        &GlobCache::default(),
+    )
+}
+
+pub fn scan_game_for_backup_with_cache(
+    game: &Game,
+    name: &str,
+    roots: &[Root],
+    manifest_dir: &StrictPath,
+    launchers: &Launchers,
+    filter: &BackupFilter,
+    wine_prefix: Option<&StrictPath>,
+    ignored_paths: &ToggledPaths,
+    #[cfg_attr(not(target_os = "windows"), allow(unused))] ignored_registry: &ToggledRegistry,
+    previous: Option<&LatestBackup>,
+    redirects: &[RedirectConfig],
+    reverse_redirects_on_restore: bool,
+    steam_shortcuts: &SteamShortcuts,
+    only_constructive_backups: bool,
+    glob_cache: &GlobCache,
 ) -> ScanInfo {
     log::trace!("[{name}] beginning scan for backup");
 
@@ -641,24 +749,16 @@ pub fn scan_game_for_backup(
             let mut launcher_entries = launchers.get_game(&root, name).peekable();
 
             if launcher_entries.peek().is_none() {
-                let platform = Os::HOST;
-                let full_install_dir = None;
-                let install_dirs = std::iter::once(name).chain(game.install_dir.keys().map(|k| k.as_ref()));
-
-                for install_dir in install_dirs {
-                    log::trace!("[{name}] parsing candidates with install dir: {}", install_dir);
-                    candidates.extend(parse_paths(
-                        raw_path,
-                        path_data,
-                        &root,
-                        Some(install_dir),
-                        full_install_dir,
-                        &all_ids,
-                        manifest_dir,
-                        steam_shortcut,
-                        platform,
-                    ));
-                }
+                candidates.extend(parse_paths_candidates(
+                    raw_path,
+                    path_data,
+                    &root,
+                    name,
+                    game,
+                    &all_ids,
+                    manifest_dir,
+                    steam_shortcut,
+                ));
             } else {
                 for launcher_entry in launcher_entries {
                     log::trace!("[{name}] parsing candidates with launcher info: {:?}", launcher_entry);
@@ -756,8 +856,8 @@ pub fn scan_game_for_backup(
         }
         let tags = path_tags.get(&path).cloned().unwrap_or_default();
         let paths = match case_sensitive {
-            None => path.glob(),
-            Some(cs) => path.glob_case_sensitive(cs),
+            None => path.glob_cached(glob_cache),
+            Some(cs) => path.glob_case_sensitive_cached(cs, glob_cache),
         };
         for p in paths {
             if p.is_file() {
@@ -4217,5 +4317,118 @@ mod tests {
                 None
             )
         );
+    }
+
+    #[test]
+    fn parse_paths_candidates_reuse_is_independent_of_install_dir() {
+        use crate::resource::manifest::placeholder as p;
+
+        let manifest_dir = StrictPath::new("/manifest");
+        let entry = GameFileEntry::default();
+
+        let raw_paths = [
+            "<root>/save.dat",
+            "<root>/<game>/save.dat",
+            "<root>/<base>/save.dat",
+            "<home>/save.dat",
+            "<root>/<storeUserId>/save.dat",
+            "<root>/<storeGameId>/save.dat",
+            "<winAppData>/save.dat",
+            "<xdgData>/save.dat",
+            "<game>/<home>/<base>.dat",
+        ];
+        let roots = [
+            Root::new("/steam", Store::Steam),
+            Root::new("/other", Store::Other),
+            Root::new("/gog", Store::Gog),
+            Root::new("/home", Store::OtherHome),
+            Root::new("/wine", Store::OtherWine),
+            Root::new("/steam/<game>", Store::Steam),
+            Root::new("/other/<game>", Store::Other),
+        ];
+        let install_dir_sets: Vec<Vec<&str>> = vec![
+            vec![],
+            vec!["My Game"],
+            vec!["game-[not]-glob", "game*glob", "dir[1]"],
+            vec!["<home>", "<root>", "<game>", "<base>"],
+            vec!["install", "install", "other install"],
+        ];
+
+        for raw_path in raw_paths {
+            for root in &roots {
+                for install_dirs in &install_dir_sets {
+                    let mut game = Game::default();
+                    game.steam.id = Some(100);
+                    game.gog.id = Some(200);
+                    game.id.lutris = Some(s("lutris-slug"));
+                    for dir in install_dirs {
+                        game.install_dir.insert((*dir).to_string(), Default::default());
+                    }
+                    let ids = game.all_ids();
+                    let name = "game name";
+
+                    let expected =
+                        parse_paths_for_install_dirs(raw_path, &entry, root, name, &game, &ids, &manifest_dir, None);
+                    let actual = parse_paths_candidates(raw_path, &entry, root, name, &game, &ids, &manifest_dir, None);
+                    let independent =
+                        !raw_path.contains(p::GAME) && !raw_path.contains(p::BASE) && !root.is_game_specific();
+                    assert_eq!(independent, parse_paths_ignores_install_dir(raw_path, root));
+                    assert_eq!(
+                        expected, actual,
+                        "raw_path={raw_path:?} root={root:?} install_dirs={install_dirs:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scan_game_for_backup_with_cache_matches_uncached_across_games() {
+        let roots = &[
+            Root::new(format!("{}/tests/root1", repo()), Store::Other),
+            Root::new(format!("{}/tests/root2", repo()), Store::Other),
+            Root::new(format!("{}/tests/root3", repo()), Store::Other),
+        ];
+        let manifest = manifest();
+        let names = ["game1", "game5"];
+        let launchers = Launchers::scan_dirs(roots, &manifest, &["game1".to_string(), "game5".to_string()]);
+        let cache = GlobCache::default();
+
+        for name in names {
+            let expected = scan_game_for_backup(
+                &manifest.0[name],
+                name,
+                roots,
+                &StrictPath::new(repo()),
+                &launchers,
+                &BackupFilter::default(),
+                None,
+                &ToggledPaths::default(),
+                &ToggledRegistry::default(),
+                None,
+                &[],
+                false,
+                &Default::default(),
+                ONLY_CONSTRUCTIVE,
+            );
+            let actual = scan_game_for_backup_with_cache(
+                &manifest.0[name],
+                name,
+                roots,
+                &StrictPath::new(repo()),
+                &launchers,
+                &BackupFilter::default(),
+                None,
+                &ToggledPaths::default(),
+                &ToggledRegistry::default(),
+                None,
+                &[],
+                false,
+                &Default::default(),
+                ONLY_CONSTRUCTIVE,
+                &cache,
+            );
+            assert_eq!(expected, actual);
+        }
     }
 }

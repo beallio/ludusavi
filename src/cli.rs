@@ -21,6 +21,7 @@ use crate::{
     cloud::{CloudChange, Rclone, Remote},
     lang::{Language, TRANSLATOR},
     notification::DesktopNotification,
+    path::GlobCache,
     prelude::{
         Error, Finality, StrictPath, SyncDirection, app_dir, get_threads_from_env, initialize_rayon, register_sigint,
         unregister_sigint,
@@ -34,7 +35,7 @@ use crate::{
     },
     scan::{
         BackupId, DuplicateDetector, Launchers, OperationStepDecision, ScanKind, SteamShortcuts, TitleFinder,
-        TitleQuery, layout::BackupLayout, prepare_backup_target, scan_game_for_backup, semantic,
+        TitleQuery, layout::BackupLayout, prepare_backup_target, scan_game_for_backup_with_cache, semantic,
     },
     watch, wrap,
 };
@@ -391,6 +392,7 @@ fn run_inner(
                 }
             }
 
+            let glob_cache = GlobCache::default();
             let step = |i, name| {
                 log::trace!("step {i} / {}: {name}", games.len());
                 let game = &manifest.0[name];
@@ -411,7 +413,7 @@ fn run_inner(
                     return None;
                 }
 
-                let scan_info = scan_game_for_backup(
+                let scan_info = scan_game_for_backup_with_cache(
                     game,
                     name,
                     &roots,
@@ -426,6 +428,7 @@ fn run_inner(
                     config.restore.reverse_redirects,
                     &steam_shortcuts,
                     config.backup.only_constructive,
+                    &glob_cache,
                 );
                 let ignored = !&config.is_game_enabled_for_backup(name) && !games_specified && !include_disabled;
                 let decision = if ignored {
