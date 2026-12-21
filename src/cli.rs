@@ -5,7 +5,7 @@ pub(crate) mod ui;
 use std::{
     collections::{BTreeSet, HashSet},
     process::Command,
-    sync::atomic::Ordering,
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -285,7 +285,12 @@ fn run_inner(
 
             let mut reporter = if api { Reporter::json() } else { Reporter::standard() };
 
-            let manifest = load_manifest(&config, &mut cache, no_manifest_update, try_manifest_update)?;
+            let manifest = Arc::new(load_manifest(
+                &config,
+                &mut cache,
+                no_manifest_update,
+                try_manifest_update,
+            )?);
 
             let backup_dir = match path {
                 None => config.backup.path.clone(),
@@ -308,7 +313,7 @@ fn run_inner(
             }
 
             let layout = BackupLayout::new(backup_dir.clone());
-            let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
+            let title_finder = TitleFinder::lazy(&config, Arc::clone(&manifest), layout.restorable_game_set());
 
             let games_specified = !games.is_empty();
             let games = match evaluate_games(|| manifest.primary_titles(), games, &title_finder) {
@@ -623,8 +628,8 @@ fn run_inner(
             }
             let backup_id = backup.as_ref().map(|x| BackupId::Named(x.clone()));
 
-            let manifest = load_manifest(&config, &mut cache, true, false).unwrap_or_default();
-            let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
+            let manifest = Arc::new(load_manifest(&config, &mut cache, true, false).unwrap_or_default());
+            let title_finder = TitleFinder::lazy(&config, Arc::clone(&manifest), layout.restorable_game_set());
 
             let games_specified = !games.is_empty();
             let games = match evaluate_games(|| layout.restorable_game_set(), games, &title_finder) {
@@ -849,8 +854,8 @@ fn run_inner(
                 };
 
                 let layout = BackupLayout::new(restore_dir.clone());
-                let manifest = load_manifest(&config, &mut cache, true, false).unwrap_or_default();
-                let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
+                let manifest = Arc::new(load_manifest(&config, &mut cache, true, false).unwrap_or_default());
+                let title_finder = TitleFinder::lazy(&config, Arc::clone(&manifest), layout.restorable_game_set());
 
                 let Some(game) = title_finder.find_one_by_name(&game) else {
                     return Err(Error::GameIsUnrecognized);
@@ -886,8 +891,8 @@ fn run_inner(
                 let games = if games.is_empty() {
                     layout.restorable_game_set().into_iter().collect()
                 } else {
-                    let manifest = load_manifest(&config, &mut cache, true, false).unwrap_or_default();
-                    let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
+                    let manifest = Arc::new(load_manifest(&config, &mut cache, true, false).unwrap_or_default());
+                    let title_finder = TitleFinder::lazy(&config, Arc::clone(&manifest), layout.restorable_game_set());
                     let games = match evaluate_games(BTreeSet::new, games, &title_finder) {
                         Ok(games) => games,
                         Err(games) => {
@@ -1878,6 +1883,48 @@ mod tests {
                 &finder,
             ),
         );
+    }
+
+    #[test]
+    fn evaluate_games_lazy_matches_eager() {
+        let manifest = Arc::new(
+            Manifest::load_from_string(
+                r#"
+                Game A: {}
+                Game B: {}
+                Alias A:
+                  alias: Game A
+                Alias B:
+                  alias: Alias A
+                "#,
+            )
+            .unwrap(),
+        );
+        let config = Config::default();
+        let eager = TitleFinder::new(&config, &manifest, BTreeSet::new());
+        let lazy = TitleFinder::lazy(&config, Arc::clone(&manifest), BTreeSet::new());
+        let unused = || -> BTreeSet<String> { panic!("named requests should not build the default set") };
+
+        let ok_requests = vec![
+            "Game B".to_string(),
+            "Alias B".to_string(),
+            "Game A".to_string(),
+            "Alias A".to_string(),
+        ];
+        let err_requests = vec![
+            "Game A".to_string(),
+            "Unknown Z".to_string(),
+            "Unknown A".to_string(),
+            "Unknown Z".to_string(),
+        ];
+
+        let lazy_ok = evaluate_games(unused, ok_requests.clone(), &lazy);
+        assert_eq!(Ok(vec!["Game A".to_string(), "Game B".to_string()]), lazy_ok);
+        assert_eq!(evaluate_games(unused, ok_requests, &eager), lazy_ok);
+
+        let lazy_err = evaluate_games(unused, err_requests.clone(), &lazy);
+        assert_eq!(Err(vec!["Unknown A".to_string(), "Unknown Z".to_string()]), lazy_err);
+        assert_eq!(evaluate_games(unused, err_requests, &eager), lazy_err);
     }
 
     #[test]

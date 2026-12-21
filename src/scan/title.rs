@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
-    sync::LazyLock,
+    sync::{Arc, LazyLock, OnceLock},
 };
 
 use itertools::Itertools;
@@ -50,16 +50,47 @@ struct TitleGameOperationInfo {
 
 #[derive(Clone, Debug, Default)]
 pub struct TitleFinder {
-    games: HashMap<String, TitleGameInfo>,
-    steam_ids: HashMap<u32, String>,
-    gog_ids: HashMap<u64, String>,
-    lutris_ids: HashMap<String, String>,
-    normalized: HashMap<String, String>,
-    aliases: HashMap<String, String>,
+    manifest: Arc<Manifest>,
+    config: Option<Config>,
+    restorables: BTreeSet<String>,
+    games: OnceLock<HashMap<String, TitleGameInfo>>,
+    steam_ids: OnceLock<HashMap<u32, String>>,
+    gog_ids: OnceLock<HashMap<u64, String>>,
+    lutris_ids: OnceLock<HashMap<String, String>>,
+    normalized: OnceLock<HashMap<String, String>>,
+    aliases: OnceLock<HashMap<String, String>>,
 }
 
 impl TitleFinder {
     pub fn new(config: &Config, manifest: &Manifest, restorables: BTreeSet<String>) -> Self {
+        let games = Self::build_games(config, manifest, &restorables);
+        Self {
+            manifest: Arc::default(),
+            config: None,
+            restorables: BTreeSet::new(),
+            normalized: OnceLock::from(Self::build_normalized(manifest.0.keys().chain(restorables.iter()))),
+            steam_ids: OnceLock::from(manifest.map_steam_ids_to_names()),
+            gog_ids: OnceLock::from(manifest.map_gog_ids_to_names()),
+            lutris_ids: OnceLock::from(manifest.map_lutris_ids_to_names()),
+            aliases: OnceLock::from(manifest.aliases()),
+            games: OnceLock::from(games),
+        }
+    }
+
+    pub fn lazy(config: &Config, manifest: Arc<Manifest>, restorables: BTreeSet<String>) -> Self {
+        Self {
+            manifest,
+            config: Some(config.clone()),
+            restorables,
+            ..Default::default()
+        }
+    }
+
+    fn build_games(
+        config: &Config,
+        manifest: &Manifest,
+        restorables: &BTreeSet<String>,
+    ) -> HashMap<String, TitleGameInfo> {
         let mut games: HashMap<String, TitleGameInfo> = HashMap::new();
         for name in manifest.0.keys() {
             let info = games.entry(name.clone()).or_default();
@@ -73,18 +104,16 @@ impl TitleFinder {
             let info = games.entry(name.clone()).or_default();
             info.restore = TitleGameOperationInfo {
                 known: true,
-                enabled: config.is_game_enabled_for_restore(&name),
-                complete: !config.any_saves_ignored(&name, ScanKind::Restore),
+                enabled: config.is_game_enabled_for_restore(name),
+                complete: !config.any_saves_ignored(name, ScanKind::Restore),
             };
         }
+        games
+    }
 
-        let steam_ids = manifest.map_steam_ids_to_names();
-        let gog_ids = manifest.map_gog_ids_to_names();
-        let lutris_ids = manifest.map_lutris_ids_to_names();
-        let aliases = manifest.aliases();
-
+    fn build_normalized<'a>(titles: impl Iterator<Item = &'a String>) -> HashMap<String, String> {
         let mut normalized: HashMap<String, String> = HashMap::new();
-        for title in games.keys() {
+        for title in titles {
             match normalized.entry(normalize_title(title)) {
                 Entry::Vacant(entry) => {
                     entry.insert(title.clone());
@@ -97,23 +126,34 @@ impl TitleFinder {
                 }
             }
         }
+        normalized
+    }
 
-        Self {
-            games,
-            steam_ids,
-            gog_ids,
-            lutris_ids,
-            normalized,
-            aliases,
+    fn all_games(&self) -> &HashMap<String, TitleGameInfo> {
+        // `None` is only for `Default`, whose manifest and restorables are empty.
+        self.games.get_or_init(|| {
+            let Some(config) = &self.config else {
+                return HashMap::new();
+            };
+            Self::build_games(config, &self.manifest, &self.restorables)
+        })
+    }
+
+    fn is_known(&self, name: &str) -> bool {
+        match self.games.get() {
+            Some(games) => games.contains_key(name),
+            None => self.manifest.0.contains_key(name) || self.restorables.contains(name),
         }
     }
 
     fn eligible(&self, game: &str, backup: bool, restore: bool) -> bool {
-        let (can_backup, can_restore) = self
-            .games
-            .get(game)
-            .map(|x| (x.backup.known, x.restore.known))
-            .unwrap_or_default();
+        let (can_backup, can_restore) = match self.games.get() {
+            Some(games) => games
+                .get(game)
+                .map(|x| (x.backup.known, x.restore.known))
+                .unwrap_or_default(),
+            None => (self.manifest.0.contains_key(game), self.restorables.contains(game)),
+        };
 
         if backup && restore {
             can_backup && can_restore
@@ -188,7 +228,10 @@ impl TitleFinder {
         'outer: {
             if singular {
                 if let Some(steam_id) = steam_id
-                    && let Some(found) = self.steam_ids.get(&steam_id)
+                    && let Some(found) = self
+                        .steam_ids
+                        .get_or_init(|| self.manifest.map_steam_ids_to_names())
+                        .get(&steam_id)
                     && self.eligible(found, backup, restore)
                 {
                     update(found.to_owned(), TitleMatch::perfect());
@@ -198,7 +241,10 @@ impl TitleFinder {
                 }
 
                 if let Some(gog_id) = gog_id
-                    && let Some(found) = self.gog_ids.get(&gog_id)
+                    && let Some(found) = self
+                        .gog_ids
+                        .get_or_init(|| self.manifest.map_gog_ids_to_names())
+                        .get(&gog_id)
                     && self.eligible(found, backup, restore)
                 {
                     update(found.to_owned(), TitleMatch::perfect());
@@ -208,7 +254,10 @@ impl TitleFinder {
                 }
 
                 if let Some(lutris_id) = lutris_id
-                    && let Some(found) = self.lutris_ids.get(&lutris_id)
+                    && let Some(found) = self
+                        .lutris_ids
+                        .get_or_init(|| self.manifest.map_lutris_ids_to_names())
+                        .get(&lutris_id)
                     && self.eligible(found, backup, restore)
                 {
                     update(found.to_owned(), TitleMatch::perfect());
@@ -218,7 +267,7 @@ impl TitleFinder {
                 }
 
                 for name in &names {
-                    if self.games.contains_key(name) && self.eligible(name, backup, restore) {
+                    if self.is_known(name) && self.eligible(name, backup, restore) {
                         update(name.to_owned(), TitleMatch::perfect());
                         if !multiple {
                             break 'outer;
@@ -229,7 +278,12 @@ impl TitleFinder {
                 if normalized {
                     for name in &names {
                         let key = normalize_title(name);
-                        if let Some(found) = self.normalized.get(&key)
+                        if let Some(found) = self
+                            .normalized
+                            .get_or_init(|| {
+                                Self::build_normalized(self.manifest.0.keys().chain(self.restorables.iter()))
+                            })
+                            .get(&key)
                             && self.eligible(found, backup, restore)
                         {
                             let score = strsim::jaro_winkler(found, &key);
@@ -245,7 +299,7 @@ impl TitleFinder {
                     let mut matches = BTreeMap::new();
 
                     for name in &names {
-                        for known in self.games.keys() {
+                        for known in self.all_games().keys() {
                             let score = if normalized {
                                 strsim::jaro_winkler(&normalize_title(known), &normalize_title(name))
                             } else {
@@ -278,7 +332,7 @@ impl TitleFinder {
                     }
                 }
             } else {
-                for (game, info) in &self.games {
+                for (game, info) in self.all_games() {
                     if (backup && !info.backup.known) || (restore && !info.restore.known) {
                         continue;
                     }
@@ -316,11 +370,10 @@ impl TitleFinder {
         // and its target (or multiple aliases for the same target) match.
         let mut resolved: BTreeMap<String, TitleMatch> = BTreeMap::new();
         for (name, info) in output {
-            let target = self
-                .aliases
-                .get(&name)
-                .map(|aliased| aliased.to_string())
-                .unwrap_or(name);
+            let target = match self.aliases.get() {
+                Some(aliases) => aliases.get(&name).cloned().unwrap_or(name),
+                None => self.manifest.resolve_alias(&name).unwrap_or(name),
+            };
             resolved
                 .entry(target)
                 .and_modify(|entry| {
@@ -1114,5 +1167,253 @@ mod tests {
             vec!["Star".to_string(), "Starbound".to_string()],
             ranked.into_iter().map(|(name, _)| name).collect::<Vec<_>>(),
         );
+    }
+
+    #[test]
+    fn lazy_finder_matches_eager_finder_for_all_query_kinds() {
+        let manifest = Manifest::load_from_string(
+            r#"
+            "Foo Bar": {}
+            "Foo Bar: Definitive Edition": {}
+            "FOO BAR": {}
+            "foo bar (2020)": {}
+            Star: {}
+            "Star Alias":
+              alias: Star
+            "Chain A":
+              alias: "Chain B"
+            "Chain B":
+              alias: Star
+            "Cycle A":
+              alias: "Cycle B"
+            "Cycle B":
+              alias: "Cycle A"
+            Broken:
+              alias: Missing
+            by-steam:
+              steam:
+                id: 10
+            by-gog:
+              gog:
+                id: 20
+            by-lutris:
+              id:
+                lutris: slug
+            backup-disabled: {}
+            backup-partial: {}
+            restore-disabled: {}
+            restore-partial: {}
+            "#,
+        )
+        .unwrap();
+        let config = Config::load_from_string(
+            r#"
+            manifest:
+                url: foo
+            roots: []
+            backup:
+                path: /backup
+                ignoredGames:
+                    - backup-disabled
+                toggledPaths:
+                    backup-partial:
+                        /foo: false
+            restore:
+                path: /restore
+                ignoredGames:
+                    - restore-disabled
+                toggledPaths:
+                    restore-partial:
+                        /foo: false
+            "#,
+        )
+        .unwrap();
+        let restorables = btree_set![
+            "Star".to_string(),
+            "Restore Only".to_string(),
+            "restore-disabled".to_string(),
+            "restore-partial".to_string(),
+        ];
+
+        let eager = TitleFinder::new(&config, &manifest, restorables.clone());
+        let fresh_lazy = || TitleFinder::lazy(&config, std::sync::Arc::new(manifest.clone()), restorables.clone());
+
+        let queries = vec![
+            TitleQuery {
+                names: vec!["Star".to_string(), "backup-disabled".to_string()],
+                ..Default::default()
+            },
+            TitleQuery {
+                names: vec!["foo bar (2020)".to_string()],
+                ..Default::default()
+            },
+            TitleQuery {
+                names: vec!["Star Alias".to_string()],
+                ..Default::default()
+            },
+            TitleQuery {
+                names: vec!["Chain A".to_string()],
+                ..Default::default()
+            },
+            TitleQuery {
+                names: vec!["Cycle A".to_string()],
+                ..Default::default()
+            },
+            TitleQuery {
+                names: vec!["Broken".to_string()],
+                ..Default::default()
+            },
+            TitleQuery {
+                names: vec!["Unknown".to_string()],
+                ..Default::default()
+            },
+            TitleQuery {
+                names: vec!["Restore Only".to_string()],
+                backup: true,
+                ..Default::default()
+            },
+            TitleQuery {
+                names: vec!["Restore Only".to_string()],
+                restore: true,
+                ..Default::default()
+            },
+            TitleQuery {
+                steam_id: Some(10),
+                ..Default::default()
+            },
+            TitleQuery {
+                gog_id: Some(20),
+                ..Default::default()
+            },
+            TitleQuery {
+                lutris_id: Some("slug".to_string()),
+                ..Default::default()
+            },
+            TitleQuery {
+                steam_id: Some(999),
+                ..Default::default()
+            },
+            TitleQuery {
+                names: vec!["foo bar (2021)".to_string()],
+                normalized: true,
+                ..Default::default()
+            },
+            TitleQuery {
+                names: vec!["FOO BAR (2024)".to_string()],
+                normalized: true,
+                ..Default::default()
+            },
+            TitleQuery {
+                names: vec!["Star Alias (2020)".to_string()],
+                normalized: true,
+                ..Default::default()
+            },
+            TitleQuery {
+                names: vec!["Star".to_string()],
+                fuzzy: true,
+                multiple: true,
+                ..Default::default()
+            },
+            TitleQuery {
+                names: vec!["Star Ali".to_string()],
+                fuzzy: true,
+                multiple: true,
+                ..Default::default()
+            },
+            TitleQuery {
+                names: vec!["star (2020)".to_string()],
+                normalized: true,
+                fuzzy: true,
+                multiple: true,
+                ..Default::default()
+            },
+            TitleQuery {
+                names: vec!["By Stea".to_string()],
+                fuzzy: true,
+                ..Default::default()
+            },
+            TitleQuery {
+                multiple: true,
+                steam_id: Some(10),
+                gog_id: Some(20),
+                lutris_id: Some("slug".to_string()),
+                names: vec!["Star".to_string(), "foo bar (2020)".to_string()],
+                normalized: true,
+                fuzzy: true,
+                ..Default::default()
+            },
+            TitleQuery::default(),
+            TitleQuery {
+                backup: true,
+                ..Default::default()
+            },
+            TitleQuery {
+                restore: true,
+                ..Default::default()
+            },
+            TitleQuery {
+                backup: true,
+                restore: true,
+                ..Default::default()
+            },
+            TitleQuery {
+                disabled: true,
+                ..Default::default()
+            },
+            TitleQuery {
+                partial: true,
+                ..Default::default()
+            },
+            TitleQuery {
+                backup: true,
+                disabled: true,
+                ..Default::default()
+            },
+            TitleQuery {
+                restore: true,
+                partial: true,
+                ..Default::default()
+            },
+        ];
+
+        for query in &queries {
+            assert_eq!(
+                eager.find(query.clone()),
+                fresh_lazy().find(query.clone()),
+                "fresh lazy finder: {query:?}"
+            );
+        }
+
+        let lazy = fresh_lazy();
+        for query in &queries {
+            assert_eq!(
+                eager.find(query.clone()),
+                lazy.find(query.clone()),
+                "sequential lazy finder: {query:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lazy_finder_does_not_build_other_indexes_for_name_lookups() {
+        let manifest = Manifest::load_from_string(
+            r#"
+            target: {}
+            alias:
+              alias: target
+            "#,
+        )
+        .unwrap();
+        let finder = TitleFinder::lazy(&Config::default(), std::sync::Arc::new(manifest), Default::default());
+
+        assert_eq!(Some("target".to_string()), finder.find_one_by_name("target"));
+        assert_eq!(Some("target".to_string()), finder.find_one_by_name("alias"));
+
+        assert!(finder.normalized.get().is_none());
+        assert!(finder.steam_ids.get().is_none());
+        assert!(finder.gog_ids.get().is_none());
+        assert!(finder.lutris_ids.get().is_none());
+        assert!(finder.aliases.get().is_none());
+        assert!(finder.games.get().is_none());
     }
 }
