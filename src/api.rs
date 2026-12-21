@@ -2,13 +2,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
 
+use crate::path::GlobCache;
+
 use crate::{
     cloud::{CloudChange, Rclone},
     prelude::{Error, app_dir},
     report,
     scan::{
         BackupId, DuplicateDetector, Launchers, OperationStepDecision, ScanKind, SteamShortcuts, TitleFinder,
-        TitleMatch, layout::BackupLayout, prepare_backup_target, scan_game_for_backup, semantic,
+        TitleMatch, layout::BackupLayout, prepare_backup_target, scan_game_for_backup_with_cache, semantic,
     },
 };
 
@@ -198,6 +200,7 @@ impl Ludusavi {
             }
         }
 
+        let glob_cache = GlobCache::default();
         let step = |i, name| {
             log::trace!("step {i} / {}: {name}", games.len());
             let game = &self.manifest.0[name];
@@ -223,7 +226,7 @@ impl Ludusavi {
                 return None;
             }
 
-            let scan_info = scan_game_for_backup(
+            let scan_info = scan_game_for_backup_with_cache(
                 game,
                 name,
                 &roots,
@@ -238,6 +241,7 @@ impl Ludusavi {
                 self.config.restore.reverse_redirects,
                 &self.steam_shortcuts,
                 self.config.backup.only_constructive,
+                &glob_cache,
             );
             let ignored = !&self.config.is_game_enabled_for_backup(name) && !games_specified && !include_disabled;
             let decision = if ignored {

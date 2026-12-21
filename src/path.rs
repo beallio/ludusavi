@@ -1,6 +1,10 @@
 use std::{
     borrow::Cow,
-    sync::{Arc, LazyLock, Mutex},
+    collections::HashMap,
+    ffi::OsString,
+    fs, io,
+    path::{self, Component, Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex, RwLock},
 };
 
 use filetime::FileTime;
@@ -176,6 +180,344 @@ impl Analysis {
 enum AnalysisMode {
     Normal,
     Glob,
+}
+
+/// Directory listings and file metadata remembered for one scan operation only. Thread-safe.
+#[derive(Debug, Default)]
+pub struct GlobCache {
+    // `None` means the metadata lookup failed.
+    metadata: RwLock<HashMap<PathBuf, Option<bool>>>,
+    listings: RwLock<HashMap<PathBuf, Arc<DirListing>>>,
+}
+
+#[derive(Debug)]
+struct DirListing {
+    entries: Vec<(OsString, Option<bool>)>,
+    error: Option<(io::ErrorKind, String)>,
+}
+
+#[derive(Debug)]
+struct CachedGlobError {
+    path: PathBuf,
+    error: io::Error,
+}
+
+impl std::fmt::Display for CachedGlobError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "attempting to read `{}` resulted in an error: {}",
+            self.path.display(),
+            self.error
+        )
+    }
+}
+
+// `Pattern::tokens` is private. For a validated pattern, every token is a literal
+// `Char` exactly when the original text has no `?`, `*`, or `[`.
+fn literal_pattern(pattern: &globetter::Pattern) -> Option<&str> {
+    let text = pattern.as_str();
+    if text.chars().any(|c| matches!(c, '?' | '*' | '[')) {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+// `Pattern::is_recursive` is private. A validated single path component is
+// recursive only when it is exactly "**".
+fn is_recursive_pattern(pattern: &globetter::Pattern) -> bool {
+    pattern.as_str() == "**"
+}
+
+// `glob_cached` always sets follow_links: true, so the path alone is the key.
+fn cached_metadata(cache: &GlobCache, path: &Path, follow_links: bool) -> Option<bool> {
+    if let Some(found) = cache.metadata.read().unwrap().get(path) {
+        return *found;
+    }
+
+    let value = if follow_links {
+        fs::metadata(path)
+    } else {
+        fs::symlink_metadata(path)
+    }
+    .ok()
+    .map(|metadata| metadata.is_dir());
+
+    cache.metadata.write().unwrap().insert(path.to_path_buf(), value);
+    value
+}
+
+fn cached_is_dir(cache: &GlobCache, path: &Path, follow_links: bool) -> bool {
+    cached_metadata(cache, path, follow_links).unwrap_or(false)
+}
+
+fn read_listing(path: &Path) -> DirListing {
+    let mut entries = Vec::new();
+    let mut error = None;
+    match fs::read_dir(path) {
+        Ok(dir) => {
+            for entry in dir {
+                match entry {
+                    Ok(entry) => {
+                        let name = entry.file_name();
+                        let is_dir = entry.file_type().ok().map(|kind| kind.is_dir());
+                        entries.push((name, is_dir));
+                    }
+                    Err(e) => {
+                        if error.is_none() {
+                            error = Some((e.kind(), e.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        Err(e) => error = Some((e.kind(), e.to_string())),
+    }
+
+    DirListing { entries, error }
+}
+
+fn cached_listing(cache: &GlobCache, path: &Path) -> Arc<DirListing> {
+    if let Some(found) = cache.listings.read().unwrap().get(path) {
+        return Arc::clone(found);
+    }
+
+    let listing = Arc::new(read_listing(path));
+    cache
+        .listings
+        .write()
+        .unwrap()
+        .insert(path.to_path_buf(), Arc::clone(&listing));
+    listing
+}
+
+const DONE: usize = usize::MAX;
+
+fn glob_with_cached(
+    pattern: &str,
+    options: globetter::MatchOptions,
+    cache: &GlobCache,
+) -> Result<Vec<Result<PathBuf, CachedGlobError>>, globetter::PatternError> {
+    #[cfg(windows)]
+    fn check_windows_verbatim(p: &Path) -> bool {
+        match &p.components().next() {
+            Some(Component::Prefix(prefix)) => prefix.kind().is_verbatim(),
+            _ => false,
+        }
+    }
+    #[cfg(not(windows))]
+    fn check_windows_verbatim(_: &Path) -> bool {
+        false
+    }
+
+    globetter::Pattern::new(pattern)?;
+
+    let mut components = Path::new(pattern).components().peekable();
+    while let Some(&Component::Prefix(..)) | Some(&Component::RootDir) = components.peek() {
+        components.next();
+    }
+    let rest = components.map(|s| s.as_os_str()).collect::<PathBuf>();
+    let normalized_pattern = Path::new(pattern).iter().collect::<PathBuf>();
+    let root_len = normalized_pattern.to_str().unwrap().len() - rest.to_str().unwrap().len();
+    let root = if root_len > 0 {
+        Some(Path::new(&pattern[..root_len]))
+    } else {
+        None
+    };
+
+    if root_len > 0 && check_windows_verbatim(root.unwrap()) {
+        return Ok(Vec::new());
+    }
+
+    let scope = root.map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+
+    let mut dir_patterns = Vec::new();
+    let components = pattern[std::cmp::min(root_len, pattern.len())..].split_terminator(path::is_separator);
+
+    for component in components {
+        dir_patterns.push(globetter::Pattern::new(component)?);
+    }
+
+    if root_len == pattern.len() {
+        // Same as globetter's manually constructed empty pattern.
+        dir_patterns.push(globetter::Pattern::new("")?);
+    }
+
+    let last_is_separator = pattern.chars().next_back().map(path::is_separator);
+    let require_dir = last_is_separator == Some(true);
+
+    let mut todo = Vec::new();
+    if !dir_patterns.is_empty() {
+        assert!(dir_patterns.len() < DONE);
+        fill_todo_cached(
+            &mut todo,
+            &dir_patterns,
+            0,
+            &scope,
+            cached_is_dir(cache, &scope, options.follow_links),
+            options,
+            cache,
+        );
+    }
+
+    let mut results = Vec::new();
+    loop {
+        if dir_patterns.is_empty() || todo.is_empty() {
+            return Ok(results);
+        }
+
+        let (path, mut idx, is_dir) = match todo.pop().unwrap() {
+            Ok(pair) => pair,
+            Err(e) => {
+                results.push(Err(e));
+                continue;
+            }
+        };
+
+        // idx -1: already checked by fill_todo, maybe the path was `.` or `..`.
+        if idx == DONE {
+            if require_dir && !is_dir {
+                continue;
+            }
+            results.push(Ok(path));
+            continue;
+        }
+
+        if is_recursive_pattern(&dir_patterns[idx]) {
+            let mut next = idx;
+
+            // Collapse consecutive recursive patterns.
+            while next + 1 < dir_patterns.len() && is_recursive_pattern(&dir_patterns[next + 1]) {
+                next += 1;
+            }
+
+            if is_dir {
+                fill_todo_cached(&mut todo, &dir_patterns, next, &path, is_dir, options, cache);
+
+                if next == dir_patterns.len() - 1 {
+                    results.push(Ok(path));
+                    continue;
+                } else {
+                    idx = next + 1;
+                }
+            } else if next == dir_patterns.len() - 1 {
+                continue;
+            } else {
+                idx = next + 1;
+            }
+        }
+
+        if dir_patterns[idx].matches_with(
+            match path.file_name().and_then(|s| s.to_str()) {
+                None => continue,
+                Some(x) => x,
+            },
+            options,
+        ) {
+            if idx == dir_patterns.len() - 1 {
+                if !require_dir || is_dir {
+                    results.push(Ok(path));
+                }
+            } else {
+                fill_todo_cached(&mut todo, &dir_patterns, idx + 1, &path, is_dir, options, cache);
+            }
+        }
+    }
+}
+
+fn fill_todo_cached(
+    todo: &mut Vec<Result<(PathBuf, usize, bool), CachedGlobError>>,
+    patterns: &[globetter::Pattern],
+    idx: usize,
+    path: &Path,
+    path_is_dir: bool,
+    options: globetter::MatchOptions,
+    cache: &GlobCache,
+) {
+    let add = |todo: &mut Vec<_>, is_dir: bool, next_path: PathBuf| {
+        if idx + 1 == patterns.len() {
+            todo.push(Ok((next_path, DONE, is_dir)));
+        } else {
+            fill_todo_cached(todo, patterns, idx + 1, &next_path, is_dir, options, cache);
+        }
+    };
+
+    let pattern = &patterns[idx];
+    let curdir = path == Path::new(".");
+    match literal_pattern(pattern) {
+        Some(s) => {
+            let special = "." == s || ".." == s;
+            let mut next_path = if curdir { PathBuf::from(s) } else { path.join(s) };
+            let next_path_plain = next_path.to_string_lossy().to_string();
+            if (special && path_is_dir)
+                || next_path == Path::new("/")
+                || (next_path_plain.ends_with(':') && next_path_plain.len() == 2)
+            {
+                add(todo, cached_is_dir(cache, &next_path, options.follow_links), next_path);
+            } else if !special {
+                if let Some(next_path_is_dir) = cached_metadata(cache, &next_path, options.follow_links) {
+                    if cfg!(all(unix, not(target_os = "macos"))) || !options.case_sensitive {
+                        add(todo, next_path_is_dir, next_path);
+                    } else if options.case_sensitive
+                        && let Ok(canonical) = fs::canonicalize(&next_path)
+                        && let Some(last) = canonical.components().next_back()
+                        && (!options.case_sensitive || last.as_os_str().to_string_lossy() == s)
+                    {
+                        next_path.pop();
+                        next_path.push(last.as_os_str());
+                        add(todo, next_path_is_dir, next_path);
+                    }
+                } else if cfg!(all(unix, not(target_os = "macos"))) && !options.case_sensitive {
+                    let listing = cached_listing(cache, path);
+                    let s_lower = s.to_lowercase();
+                    for (name, _) in &listing.entries {
+                        let name = name.to_string_lossy().to_string();
+                        if name.to_lowercase() == s_lower {
+                            let mut next_path = next_path.clone();
+                            next_path.pop();
+                            next_path.push(name);
+                            add(todo, cached_is_dir(cache, &next_path, options.follow_links), next_path);
+                        }
+                    }
+                }
+            }
+        }
+        None if path_is_dir => {
+            let listing = cached_listing(cache, path);
+            if let Some((kind, message)) = &listing.error {
+                todo.push(Err(CachedGlobError {
+                    path: path.to_path_buf(),
+                    error: io::Error::new(*kind, message.clone()),
+                }));
+            } else {
+                let mut children = listing
+                    .entries
+                    .iter()
+                    .map(|(name, is_dir)| {
+                        let child = if curdir {
+                            Path::new(name).to_path_buf()
+                        } else {
+                            path.join(name)
+                        };
+                        (child, is_dir.unwrap())
+                    })
+                    .collect::<Vec<_>>();
+                children.sort_by(|p1, p2| p2.0.file_name().cmp(&p1.0.file_name()));
+                todo.extend(children.into_iter().map(|x| Ok((x.0, idx, x.1))));
+
+                // Matching `.` and `..` requires a literal leading dot.
+                if !pattern.as_str().is_empty() && pattern.as_str().starts_with('.') {
+                    for &special in &[".", ".."] {
+                        if pattern.matches_with(special, options) {
+                            add(todo, true, path.join(special));
+                        }
+                    }
+                }
+            }
+        }
+        None => {}
+    }
 }
 
 /// This is a wrapper around paths to make it more obvious when we're
@@ -1214,6 +1556,10 @@ impl StrictPath {
         self.glob_case_sensitive(Os::HOST.is_case_sensitive())
     }
 
+    pub fn glob_cached(&self, cache: &GlobCache) -> Vec<StrictPath> {
+        self.glob_case_sensitive_cached(Os::HOST.is_case_sensitive(), cache)
+    }
+
     pub fn glob_case_sensitive(&self, case_sensitive: bool) -> Vec<StrictPath> {
         if self.raw.trim().is_empty() {
             return vec![];
@@ -1228,6 +1574,36 @@ impl StrictPath {
         let rendered = self.render();
         match globetter::glob_with(&rendered, options) {
             Ok(xs) => xs
+                .filter_map(|r| {
+                    if let Err(e) = &r {
+                        log::trace!("Glob error 2: {rendered} | {e}");
+                    }
+                    r.ok()
+                })
+                .map(StrictPath::from)
+                .collect(),
+            Err(e) => {
+                log::trace!("Glob error 1: {rendered} | {e}");
+                vec![]
+            }
+        }
+    }
+
+    pub fn glob_case_sensitive_cached(&self, case_sensitive: bool, cache: &GlobCache) -> Vec<StrictPath> {
+        if self.raw.trim().is_empty() {
+            return vec![];
+        }
+
+        let options = globetter::MatchOptions {
+            case_sensitive,
+            require_literal_separator: true,
+            require_literal_leading_dot: false,
+            follow_links: true,
+        };
+        let rendered = self.render();
+        match glob_with_cached(&rendered, options, cache) {
+            Ok(xs) => xs
+                .into_iter()
                 .filter_map(|r| {
                     if let Err(e) = &r {
                         log::trace!("Glob error 2: {rendered} | {e}");
@@ -2868,5 +3244,299 @@ mod tests {
             chunk_size: 19,
         };
         assert!(!StrictPath::readers_have_same_content(r1, r2).unwrap());
+    }
+
+    mod glob_cache {
+        use pretty_assertions::assert_eq;
+
+        use super::*;
+
+        fn base_path(tmp: &tempfile::TempDir) -> StrictPath {
+            StrictPath::from(tmp.path()).interpreted().unwrap()
+        }
+
+        fn assert_same_as_uncached(pattern: &StrictPath, cache: &GlobCache) {
+            for case_sensitive in [true, false] {
+                assert_eq!(
+                    pattern.glob_case_sensitive(case_sensitive),
+                    pattern.glob_case_sensitive_cached(case_sensitive, cache),
+                    "pattern={} case_sensitive={case_sensitive}",
+                    pattern.raw(),
+                );
+            }
+            assert_eq!(pattern.glob(), pattern.glob_cached(cache));
+        }
+
+        #[test]
+        fn cache_is_send_and_sync() {
+            fn assert_send_sync<T: Send + Sync>() {}
+            assert_send_sync::<GlobCache>();
+            let _ = GlobCache::default();
+        }
+
+        #[test]
+        fn handles_empty_whitespace_and_invalid_patterns() {
+            let cache = GlobCache::default();
+            for raw in ["", "   ", "[unclosed"] {
+                let path = StrictPath::new(raw);
+                assert_eq!(
+                    path.glob_case_sensitive(true),
+                    path.glob_case_sensitive_cached(true, &cache)
+                );
+                assert_eq!(
+                    path.glob_case_sensitive(false),
+                    path.glob_case_sensitive_cached(false, &cache)
+                );
+                assert!(path.glob_case_sensitive_cached(true, &cache).is_empty());
+            }
+        }
+
+        #[test]
+        fn matches_uncached_for_pattern_kinds() {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            std::fs::create_dir_all(root.join("dir_a")).unwrap();
+            std::fs::create_dir_all(root.join("dir_b")).unwrap();
+            std::fs::create_dir_all(root.join("nested/sub")).unwrap();
+            std::fs::create_dir_all(root.join("file_parent")).unwrap();
+            std::fs::create_dir_all(root.join("dir_parent/item")).unwrap();
+            std::fs::write(root.join("a.txt"), "a").unwrap();
+            std::fs::write(root.join("b.txt"), "b").unwrap();
+            std::fs::write(root.join("ab.txt"), "ab").unwrap();
+            std::fs::write(root.join("alpha.txt"), "alpha").unwrap();
+            std::fs::write(root.join("beta.txt"), "beta").unwrap();
+            std::fs::write(root.join("gamma.log"), "gamma").unwrap();
+            std::fs::write(root.join("nested/a.txt"), "na").unwrap();
+            std::fs::write(root.join("nested/sub/deep.txt"), "deep").unwrap();
+            std::fs::write(root.join("file_parent/item"), "file").unwrap();
+            std::fs::write(root.join("dir_parent/item/child.txt"), "child").unwrap();
+
+            let base = base_path(&tmp);
+            let cache = GlobCache::default();
+            let patterns = [
+                base.joined("a.txt"),
+                base.joined("*"),
+                base.joined("*.*"),
+                base.joined("**"),
+                base.joined("**/*.txt"),
+                base.joined("?.txt"),
+                base.joined("[ab].txt"),
+                base.joined("*/"),
+                base.joined("*/*.txt"),
+                base.joined("*/item"),
+                base.joined("*/item/"),
+                base.joined("a.txt/"),
+                base.joined("dir_a/"),
+                base.joined("missing/*"),
+                base.joined("missing/file.txt"),
+            ];
+            for pattern in &patterns {
+                assert_same_as_uncached(pattern, &cache);
+            }
+
+            let item_both = base.joined("*/item").glob_case_sensitive_cached(true, &cache);
+            assert_eq!(2, item_both.len());
+            let single = base.joined("?.txt").glob_case_sensitive_cached(true, &cache);
+            assert_eq!(2, single.len());
+            let class = base.joined("[ab].txt").glob_case_sensitive_cached(true, &cache);
+            assert_eq!(2, class.len());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn matches_uncached_with_symlinks() {
+            use std::os::unix::fs::symlink;
+
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            std::fs::create_dir_all(root.join("real_dir")).unwrap();
+            std::fs::write(root.join("real_dir/inside.txt"), "inside").unwrap();
+            std::fs::write(root.join("real_file.txt"), "real").unwrap();
+            symlink(root.join("real_dir"), root.join("link_dir")).unwrap();
+            symlink(root.join("real_file.txt"), root.join("link_file.txt")).unwrap();
+
+            let base = base_path(&tmp);
+            let cache = GlobCache::default();
+            let patterns = [
+                base.joined("link_*"),
+                base.joined("*/"),
+                base.joined("*/*.txt"),
+                base.joined("*/inside.txt"),
+                base.joined("link_dir/*.txt"),
+                base.joined("link_dir/inside.txt"),
+                base.joined("link_*/inside.txt"),
+                base.joined("link_file.txt"),
+                base.joined("link_file.txt/"),
+            ];
+            for pattern in &patterns {
+                assert_same_as_uncached(pattern, &cache);
+            }
+
+            let wildcard_links = base.joined("link_*").glob_case_sensitive_cached(true, &cache);
+            assert_eq!(2, wildcard_links.len());
+            // On macOS, globetter canonicalizes case-sensitive literal parts, so a symlink's target name never matches.
+            #[cfg(not(target_os = "macos"))]
+            {
+                let literal_dir = base.joined("link_dir/*.txt").glob_case_sensitive_cached(true, &cache);
+                assert_eq!(
+                    vec!["inside.txt".to_string()],
+                    literal_dir.into_iter().filter_map(|p| p.leaf()).collect::<Vec<_>>()
+                );
+                let literal_file = base.joined("link_file.txt").glob_case_sensitive_cached(true, &cache);
+                assert_eq!(1, literal_file.len());
+            }
+        }
+
+        #[test]
+        fn matches_uncached_for_metacharacter_directory() {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            std::fs::create_dir_all(root.join("[meta]")).unwrap();
+            std::fs::write(root.join("[meta]/save.txt"), "save").unwrap();
+            std::fs::write(root.join("[meta]/other.log"), "other").unwrap();
+
+            let base = base_path(&tmp);
+            let escaped_dir = base.joined("[meta]").globbable();
+            let shell_escaped = format!(
+                "{}/{}",
+                globetter::Pattern::escape(base.raw()),
+                globetter::Pattern::escape("[meta]")
+            );
+            let patterns = [
+                StrictPath::new(escaped_dir.clone()).joined("*.txt"),
+                StrictPath::new(escaped_dir.clone()).joined("save.txt"),
+                StrictPath::new(shell_escaped.clone()).joined("*"),
+                StrictPath::new(shell_escaped).joined("save.txt"),
+            ];
+            let cache = GlobCache::default();
+            for pattern in &patterns {
+                assert_same_as_uncached(pattern, &cache);
+            }
+
+            let txt = StrictPath::new(escaped_dir)
+                .joined("*.txt")
+                .glob_case_sensitive_cached(true, &cache);
+            assert_eq!(
+                vec!["save.txt".to_string()],
+                txt.into_iter().filter_map(|p| p.leaf()).collect::<Vec<_>>()
+            );
+        }
+
+        #[test]
+        fn missing_parent_and_unreadable_directory() {
+            let tmp = tempfile::tempdir().unwrap();
+            #[cfg(unix)]
+            let root = tmp.path();
+            let base = base_path(&tmp);
+            let cache = GlobCache::default();
+
+            let missing = [
+                base.joined("missing/*"),
+                base.joined("missing/child.txt"),
+                base.joined("missing/child/*.txt"),
+            ];
+            for pattern in &missing {
+                assert_same_as_uncached(pattern, &cache);
+                assert!(pattern.glob_case_sensitive_cached(true, &cache).is_empty());
+            }
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+
+                let locked = root.join("locked");
+                std::fs::create_dir(&locked).unwrap();
+                std::fs::write(locked.join("secret.txt"), "secret").unwrap();
+                std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+                let readable = std::fs::read_dir(&locked).is_ok();
+                let patterns = [
+                    base.joined("locked/*"),
+                    base.joined("locked/*.txt"),
+                    base.joined("locked/secret.txt"),
+                    base.joined("locked/SECRET.txt"),
+                ];
+                let unreadable_cache = GlobCache::default();
+                for pattern in &patterns {
+                    assert_same_as_uncached(pattern, &unreadable_cache);
+                    if !readable {
+                        assert!(pattern.glob_case_sensitive_cached(true, &unreadable_cache).is_empty());
+                        assert!(pattern.glob_case_sensitive_cached(false, &unreadable_cache).is_empty());
+                    }
+                }
+
+                std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn matches_uncached_case_misses_on_linux() {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            std::fs::create_dir_all(root.join("SubDir")).unwrap();
+            std::fs::write(root.join("Save.txt"), "save").unwrap();
+            std::fs::write(root.join("SubDir/Inner.txt"), "inner").unwrap();
+
+            let base = base_path(&tmp);
+            let cache = GlobCache::default();
+            let patterns = [
+                base.joined("save.txt"),
+                base.joined("SAVE.TXT"),
+                base.joined("subdir/inner.txt"),
+                base.joined("SubDir/INNER.txt"),
+                base.joined("s*.txt"),
+                base.joined("sub*/inner.txt"),
+            ];
+            for pattern in &patterns {
+                assert_same_as_uncached(pattern, &cache);
+            }
+
+            let miss = base.joined("save.txt").glob_case_sensitive_cached(false, &cache);
+            assert_eq!(
+                vec!["Save.txt".to_string()],
+                miss.into_iter().filter_map(|p| p.leaf()).collect::<Vec<_>>()
+            );
+            let nested = base
+                .joined("subdir/inner.txt")
+                .glob_case_sensitive_cached(false, &cache);
+            assert_eq!(
+                vec!["Inner.txt".to_string()],
+                nested.into_iter().filter_map(|p| p.leaf()).collect::<Vec<_>>()
+            );
+            assert!(
+                base.joined("save.txt")
+                    .glob_case_sensitive_cached(true, &cache)
+                    .is_empty()
+            );
+            let wildcard = base.joined("s*.txt").glob_case_sensitive_cached(false, &cache);
+            assert_eq!(1, wildcard.len());
+        }
+
+        #[test]
+        fn shared_cache_reuses_and_new_cache_sees_new_files() {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            std::fs::write(root.join("one.txt"), "1").unwrap();
+            let base = base_path(&tmp);
+            let pattern = base.joined("*.txt");
+
+            let cache_a = GlobCache::default();
+            let first = pattern.glob_case_sensitive_cached(true, &cache_a);
+            assert_eq!(1, first.len());
+            assert_eq!(first, pattern.glob_case_sensitive_cached(true, &cache_a));
+            assert_eq!(first, pattern.glob_case_sensitive(true));
+
+            std::fs::write(root.join("two.txt"), "2").unwrap();
+
+            assert_eq!(first, pattern.glob_case_sensitive_cached(true, &cache_a));
+
+            let cache_b = GlobCache::default();
+            let fresh = pattern.glob_case_sensitive_cached(true, &cache_b);
+            let uncached = pattern.glob_case_sensitive(true);
+            assert_eq!(uncached, fresh);
+            assert_eq!(2, fresh.len());
+            assert_ne!(first, fresh);
+        }
     }
 }
