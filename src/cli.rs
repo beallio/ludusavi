@@ -325,6 +325,12 @@ fn run_inner(
                 }
             };
 
+            let title_finder = if games_specified {
+                title_finder.for_subjects(&games)
+            } else {
+                title_finder
+            };
+
             let launchers = Launchers::scan(&roots, &manifest, &games, &title_finder, None);
             let filter = config.backup.filter.clone();
             let toggled_paths = config.backup.toggled_paths.clone();
@@ -639,6 +645,11 @@ fn run_inner(
                     reporter.print_failure();
                     return Err(Error::CliUnrecognizedGames { games });
                 }
+            };
+            let title_finder = if games_specified {
+                title_finder.for_subjects(&games)
+            } else {
+                title_finder
             };
             let prefix_candidates = semantic::PrefixCandidates::scan(&config, &manifest, &title_finder, &games);
 
