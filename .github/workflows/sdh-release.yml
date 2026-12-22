@@ -46,7 +46,10 @@ jobs:
           gh release create "$TAG" dist/* --prerelease --title "Ludusavi $TAG (SDH-Ludusavi build)" --notes \
             "Linux build of Ludusavi for the SDH-Ludusavi Steam Deck plugin, made from commit ${GITHUB_SHA}.
 
-          It is upstream Ludusavi plus speed improvements: checking one game loads only the data it needs,
-          and scanning a whole library repeats much less work. Backups and restores work the same way.
+          It is a development version of upstream Ludusavi plus speed improvements: checking one game loads
+          only the data it needs, and scanning a whole library repeats much less work.
+
+          It can include upstream features and fixes that are newer than the latest official release. See
+          https://github.com/beallio/ludusavi/blob/${GITHUB_SHA}/CHANGELOG.md for the full list.
 
           This is not an official Ludusavi release. See https://github.com/mtkennerly/ludusavi for official releases."
