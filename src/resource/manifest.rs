@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 #[cfg(unix)]
 use std::time::Duration;
 use std::time::SystemTime;
@@ -203,9 +204,7 @@ pub enum Source {
     Secondary(String),
 }
 
-#[derive(
-    Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, bitcode::Encode, bitcode::Decode,
-)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Manifest(pub BTreeMap<String, Game>);
 
 #[derive(
@@ -528,11 +527,46 @@ const CACHE_PREFIX: &str = concat!(
     env!("LUDUSAVI_MANIFEST_SCHEMA_HASH"),
     ":"
 );
+const CACHE_CHUNK_SIZE: usize = 256;
+
+#[derive(bitcode::Encode, bitcode::Decode)]
+struct CacheIndex<'a> {
+    titles: &'a str,
+    title_ends: Vec<u32>,
+    aliases: Vec<(u32, &'a str)>,
+    chunk_ends: Vec<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ManifestSnapshot {
+    cache: Arc<std::fs::File>,
+    secondaries: Arc<Vec<Secondary>>,
+}
+
+impl ManifestSnapshot {
+    pub fn load_full(&self, config: &Config) -> Option<Manifest> {
+        let mut file = &*self.cache;
+        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0)).ok()?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes).ok()?;
+        let (_, _, body) = Manifest::split_cache(&bytes)?;
+        let mut manifest = Manifest::decode_cache(body)?;
+        for game in manifest.0.values_mut() {
+            game.sources.insert(Source::Primary);
+        }
+        for secondary in self.secondaries.iter() {
+            manifest.incorporate_secondary_manifest(secondary.clone());
+        }
+        manifest.add_custom_games(config);
+        Some(manifest)
+    }
+}
 
 impl Manifest {
     /// Binary copy of the parsed primary manifest, because parsing the YAML is slow: `version:schema:sha1:stamp`,
-    /// a newline, then the bitcode-encoded manifest. The stamp is the YAML file's metadata, so a settled, unchanged
-    /// file skips reading and hashing it.
+    /// a newline, a little-endian u32 index length, a bitcode index (concatenated titles, their end offsets,
+    /// sparse aliases, and chunk end offsets), then bitcode-encoded 256-game chunks. The stamp is the YAML
+    /// file's metadata, so a settled, unchanged file skips reading and hashing it.
     fn cache_path() -> StrictPath {
         app_dir().joined("cache/manifest.bin")
     }
@@ -546,13 +580,201 @@ impl Manifest {
         format!("{CACHE_PREFIX}{sha}:{stamp}")
     }
 
+    fn parse_cache_header(header: &str) -> Option<(&str, &str)> {
+        let rest = header.strip_prefix(CACHE_PREFIX)?;
+        rest.split_once(':')
+    }
+
     /// Returns the sha1, stamp, and body bytes, or `None` if the cache is not for this version and schema.
     fn split_cache(bytes: &[u8]) -> Option<(&str, &str, &[u8])> {
         let newline = bytes.iter().position(|&b| b == b'\n')?;
         let header = std::str::from_utf8(&bytes[..newline]).ok()?;
-        let rest = header.strip_prefix(CACHE_PREFIX)?;
-        let (sha, stamp) = rest.split_once(':')?;
+        let (sha, stamp) = Self::parse_cache_header(header)?;
         Some((sha, stamp, &bytes[newline + 1..]))
+    }
+
+    fn read_cache_header(file: &mut std::fs::File) -> Option<String> {
+        let mut header = Vec::new();
+        let mut buf = [0u8; 256];
+        loop {
+            let n = std::io::Read::read(file, &mut buf).ok()?;
+            if n == 0 {
+                return None;
+            }
+            if let Some(newline) = buf[..n].iter().position(|&b| b == b'\n') {
+                header.extend_from_slice(&buf[..newline]);
+                let header_len = header.len() as u64 + 1;
+                std::io::Seek::seek(file, std::io::SeekFrom::Start(header_len)).ok()?;
+                return String::from_utf8(header).ok();
+            }
+            header.extend_from_slice(&buf[..n]);
+            if header.len() > 1024 {
+                return None;
+            }
+        }
+    }
+
+    /// Body layout: a little-endian u32 index length, the bitcode index, then 256-game chunks of bitcode-encoded
+    /// `Game` values without their titles (aliases are kept sparsely in the index).
+    fn encode_cache(manifest: &Manifest) -> Vec<u8> {
+        let mut titles = String::new();
+        let mut title_ends = Vec::with_capacity(manifest.0.len());
+        let mut aliases = Vec::new();
+        for (pos, (title, game)) in manifest.0.iter().enumerate() {
+            titles.push_str(title);
+            title_ends.push(titles.len() as u32);
+            if let Some(alias) = game.alias.as_deref() {
+                aliases.push((pos as u32, alias));
+            }
+        }
+
+        let mut chunks = Vec::new();
+        let mut chunk_ends = Vec::new();
+        let mut chunk = Vec::with_capacity(CACHE_CHUNK_SIZE);
+        for game in manifest.0.values() {
+            let mut game = game.clone();
+            game.alias = None;
+            chunk.push(game);
+            if chunk.len() == CACHE_CHUNK_SIZE {
+                chunks.extend_from_slice(&bitcode::encode(&chunk));
+                chunk_ends.push(chunks.len() as u32);
+                chunk.clear();
+            }
+        }
+        if !chunk.is_empty() {
+            chunks.extend_from_slice(&bitcode::encode(&chunk));
+            chunk_ends.push(chunks.len() as u32);
+        }
+
+        let index = CacheIndex {
+            titles: &titles,
+            title_ends,
+            aliases,
+            chunk_ends,
+        };
+        let index = bitcode::encode(&index);
+        let mut out = Vec::with_capacity(4 + index.len() + chunks.len());
+        out.extend_from_slice(&(index.len() as u32).to_le_bytes());
+        out.extend_from_slice(&index);
+        out.extend_from_slice(&chunks);
+        out
+    }
+
+    fn validate_index(index: &CacheIndex<'_>, chunks_len: u64) -> Option<()> {
+        let title_count = index.title_ends.len();
+        let mut prev_end = 0usize;
+        let mut prev_title: Option<&str> = None;
+        for (i, &end) in index.title_ends.iter().enumerate() {
+            let end = usize::try_from(end).ok()?;
+            let blank_first = i == 0 && end == 0;
+            if (!blank_first && end <= prev_end) || end > index.titles.len() || !index.titles.is_char_boundary(end) {
+                return None;
+            }
+            let title = index.titles.get(prev_end..end)?;
+            if prev_title.is_some_and(|prev| title <= prev) {
+                return None;
+            }
+            prev_title = Some(title);
+            prev_end = end;
+        }
+        if prev_end != index.titles.len() {
+            return None;
+        }
+
+        let mut prev_pos: Option<usize> = None;
+        for &(pos, _) in &index.aliases {
+            let pos = usize::try_from(pos).ok()?;
+            if pos >= title_count || prev_pos.is_some_and(|prev| pos <= prev) {
+                return None;
+            }
+            prev_pos = Some(pos);
+        }
+
+        if index.chunk_ends.len() != title_count.div_ceil(CACHE_CHUNK_SIZE) {
+            return None;
+        }
+        let mut prev_end = 0u64;
+        for &end in &index.chunk_ends {
+            let end = u64::from(end);
+            if end <= prev_end {
+                return None;
+            }
+            prev_end = end;
+        }
+        if prev_end != chunks_len {
+            return None;
+        }
+        Some(())
+    }
+
+    fn cached_title<'a>(index: &CacheIndex<'a>, pos: usize) -> Option<&'a str> {
+        let end = usize::try_from(*index.title_ends.get(pos)?).ok()?;
+        let start = if pos == 0 {
+            0
+        } else {
+            usize::try_from(*index.title_ends.get(pos - 1)?).ok()?
+        };
+        let titles: &'a str = index.titles;
+        titles.get(start..end)
+    }
+
+    fn lookup_cached_title(index: &CacheIndex<'_>, name: &str) -> Option<usize> {
+        let (mut lo, mut hi) = (0, index.title_ends.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match Self::cached_title(index, mid)?.cmp(name) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Some(mid),
+            }
+        }
+        None
+    }
+
+    fn cached_alias<'a>(index: &CacheIndex<'a>, pos: u32) -> Option<&'a str> {
+        let i = index.aliases.binary_search_by_key(&pos, |(p, _)| *p).ok()?;
+        index.aliases.get(i).map(|(_, alias)| *alias)
+    }
+
+    fn decode_cache(bytes: &[u8]) -> Option<Manifest> {
+        let index_len = usize::try_from(u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?)).ok()?;
+        let index_end = 4usize.checked_add(index_len)?;
+        let index_bytes = bytes.get(4..index_end)?;
+        let chunks_bytes = bytes.get(index_end..)?;
+        let index: CacheIndex<'_> = bitcode::decode(index_bytes).ok()?;
+        Self::validate_index(&index, u64::try_from(chunks_bytes.len()).ok()?)?;
+
+        let title_count = index.title_ends.len();
+        let mut games = Vec::with_capacity(title_count);
+        let mut chunk_start = 0usize;
+        let mut pos = 0usize;
+        let mut alias_pos = 0usize;
+        for &chunk_end in &index.chunk_ends {
+            let chunk_end = usize::try_from(chunk_end).ok()?;
+            let chunk_bytes = chunks_bytes.get(chunk_start..chunk_end)?;
+            let chunk: Vec<Game> = bitcode::decode(chunk_bytes).ok()?;
+            let expected = title_count.checked_sub(pos)?.min(CACHE_CHUNK_SIZE);
+            if chunk.len() != expected {
+                return None;
+            }
+            for mut game in chunk {
+                let title = Self::cached_title(&index, pos)?.to_string();
+                game.alias = if alias_pos < index.aliases.len() && index.aliases[alias_pos].0 as usize == pos {
+                    let alias = index.aliases[alias_pos].1.to_string();
+                    alias_pos += 1;
+                    Some(alias)
+                } else {
+                    None
+                };
+                games.push((title, game));
+                pos += 1;
+            }
+            chunk_start = chunk_end;
+        }
+        if pos != title_count || alias_pos != index.aliases.len() {
+            return None;
+        }
+        Some(Manifest(games.into_iter().collect()))
     }
 
     #[cfg(unix)]
@@ -601,7 +823,8 @@ impl Manifest {
 
     fn save_cache_for_content(cache_path: &StrictPath, content: &str, manifest: Manifest) -> Manifest {
         let sha = Self::content_sha1(content.as_bytes());
-        Self::save_cache_logged(cache_path, &Self::cache_header(&sha, ""), &bitcode::encode(&manifest));
+        let body = Self::encode_cache(&manifest);
+        Self::save_cache_logged(cache_path, &Self::cache_header(&sha, ""), &body);
         manifest
     }
 
@@ -631,7 +854,7 @@ impl Manifest {
         if let Some((_, cached_stamp, body)) = header
             && !cached_stamp.is_empty()
             && cached_stamp == pre_stamp
-            && let Ok(manifest) = bitcode::decode::<Manifest>(body)
+            && let Some(manifest) = Self::decode_cache(body)
         {
             return Ok(manifest);
         }
@@ -650,7 +873,7 @@ impl Manifest {
         };
         if let Some((cached_sha, cached_stamp, body)) = header
             && cached_sha == sha.as_str()
-            && let Ok(manifest) = bitcode::decode::<Manifest>(body)
+            && let Some(manifest) = Self::decode_cache(body)
         {
             if !stamp.is_empty() && stamp != cached_stamp {
                 Self::save_cache_logged(cache_path, &Self::cache_header(&sha, &stamp), body);
@@ -663,7 +886,7 @@ impl Manifest {
         Self::save_cache_logged(
             cache_path,
             &Self::cache_header(&sha, &stamp),
-            &bitcode::encode(&manifest),
+            &Self::encode_cache(&manifest),
         );
         Ok(manifest)
     }
@@ -711,6 +934,151 @@ impl Manifest {
                 why: format!("{e}"),
                 identifier: None,
             })
+    }
+
+    pub fn load_partial(config: &Config, names: &[String]) -> Option<(Self, ManifestSnapshot)> {
+        Self::load_partial_at(&Self::path(), &Self::cache_path(), config, names)
+    }
+
+    fn load_partial_at(
+        path: &StrictPath,
+        cache_path: &StrictPath,
+        config: &Config,
+        names: &[String],
+    ) -> Option<(Self, ManifestSnapshot)> {
+        if names.is_empty() || !config.manifest.enable {
+            return None;
+        }
+        let metadata = path.metadata().ok()?;
+        let stamp = Self::stamp(&metadata);
+        if stamp.is_empty() {
+            return None;
+        }
+
+        let mut file = std::fs::File::open(cache_path.as_std_path_buf().ok()?).ok()?;
+        let file_len = file.metadata().ok()?.len();
+        let header = Self::read_cache_header(&mut file)?;
+        let (sha, cached_stamp) = Self::parse_cache_header(&header)?;
+        if sha.is_empty() || cached_stamp.is_empty() || cached_stamp != stamp {
+            return None;
+        }
+
+        let header_len = header.len() as u64 + 1;
+        let index_len_at = header_len.checked_add(4)?;
+        if index_len_at > file_len {
+            return None;
+        }
+        let mut len_bytes = [0u8; 4];
+        std::io::Read::read_exact(&mut file, &mut len_bytes).ok()?;
+        let index_len = u64::from(u32::from_le_bytes(len_bytes));
+        let chunks_start = index_len_at.checked_add(index_len)?;
+        if chunks_start > file_len {
+            return None;
+        }
+        let mut index_bytes = vec![0u8; usize::try_from(index_len).ok()?];
+        std::io::Read::read_exact(&mut file, &mut index_bytes).ok()?;
+        let index: CacheIndex<'_> = bitcode::decode(&index_bytes).ok()?;
+        Self::validate_index(&index, file_len - chunks_start)?;
+
+        let secondaries = Self::collect_secondary_manifests(config);
+        let mut needed: BTreeSet<String> = names.iter().cloned().collect();
+        let mut edges: HashMap<String, Vec<String>> = HashMap::new();
+        fn add_edge(edges: &mut HashMap<String, Vec<String>>, from: &str, to: &str) {
+            edges.entry(from.to_string()).or_default().push(to.to_string());
+            edges.entry(to.to_string()).or_default().push(from.to_string());
+        }
+        for &(pos, target) in &index.aliases {
+            let pos = usize::try_from(pos).ok()?;
+            let title = Self::cached_title(&index, pos)?;
+            add_edge(&mut edges, title, target);
+        }
+        for custom in &config.custom_games {
+            if custom.ignore || custom.name.is_empty() || custom.name.trim() != custom.name {
+                continue;
+            }
+            needed.insert(custom.name.clone());
+            if let Some(alias) = custom.alias.as_deref() {
+                add_edge(&mut edges, &custom.name, alias);
+            }
+        }
+        for secondary in &secondaries {
+            for (name, game) in &secondary.data.0 {
+                if name.is_empty() || name.trim() != name {
+                    continue;
+                }
+                needed.insert(name.clone());
+                if let Some(alias) = game.alias.as_deref() {
+                    add_edge(&mut edges, name, alias);
+                }
+            }
+        }
+
+        let mut queue: Vec<String> = needed.iter().cloned().collect();
+        while let Some(name) = queue.pop() {
+            if let Some(neighbors) = edges.get(&name) {
+                for neighbor in neighbors {
+                    if needed.insert(neighbor.clone()) {
+                        queue.push(neighbor.clone());
+                    }
+                }
+            }
+        }
+
+        let mut positions = BTreeSet::new();
+        for name in &needed {
+            if let Some(pos) = Self::lookup_cached_title(&index, name) {
+                positions.insert(pos);
+            }
+        }
+        let mut chunks_needed = BTreeSet::new();
+        for &pos in &positions {
+            chunks_needed.insert(pos / CACHE_CHUNK_SIZE);
+        }
+
+        let title_count = index.title_ends.len();
+        let mut manifest = BTreeMap::new();
+        for chunk_index in chunks_needed {
+            let chunk_start = if chunk_index == 0 {
+                0u64
+            } else {
+                u64::from(*index.chunk_ends.get(chunk_index - 1)?)
+            };
+            let chunk_end = u64::from(*index.chunk_ends.get(chunk_index)?);
+            std::io::Seek::seek(
+                &mut file,
+                std::io::SeekFrom::Start(chunks_start.checked_add(chunk_start)?),
+            )
+            .ok()?;
+            let len = usize::try_from(chunk_end - chunk_start).ok()?;
+            let mut buf = vec![0u8; len];
+            std::io::Read::read_exact(&mut file, &mut buf).ok()?;
+            let chunk: Vec<Game> = bitcode::decode(&buf).ok()?;
+            let chunk_first = chunk_index.checked_mul(CACHE_CHUNK_SIZE)?;
+            let expected = title_count.checked_sub(chunk_first)?.min(CACHE_CHUNK_SIZE);
+            if chunk.len() != expected {
+                return None;
+            }
+            for (i, mut game) in chunk.into_iter().enumerate() {
+                let pos = chunk_first + i;
+                if positions.contains(&pos) {
+                    let title = Self::cached_title(&index, pos)?.to_string();
+                    game.alias = Self::cached_alias(&index, u32::try_from(pos).ok()?).map(str::to_string);
+                    game.sources.insert(Source::Primary);
+                    manifest.insert(title, game);
+                }
+            }
+        }
+        let mut manifest = Manifest(manifest);
+        let secondaries = Arc::new(secondaries);
+        manifest.incorporate_secondary_manifests(secondaries.as_ref().clone());
+        manifest.add_custom_games(config);
+        Some((
+            manifest,
+            ManifestSnapshot {
+                cache: Arc::new(file),
+                secondaries,
+            },
+        ))
     }
 
     pub fn should_update(url: &str, cache: &cache::Manifests, force: bool, primary: bool) -> bool {
@@ -921,7 +1289,8 @@ impl Manifest {
             self.0.clear();
         }
 
-        self.load_secondary_manifests(config);
+        let secondaries = Self::collect_secondary_manifests(config);
+        self.incorporate_secondary_manifests(secondaries);
         self.add_custom_games(config);
     }
 
@@ -1027,14 +1396,11 @@ impl Manifest {
         }
     }
 
-    pub fn load_secondary_manifests(&mut self, config: &Config) {
-        for secondary in config.manifest.load_secondary_manifests() {
-            self.incorporate_secondary_manifest(secondary);
-        }
-
+    fn collect_secondary_manifests(config: &Config) -> Vec<Secondary> {
+        let mut out = config.manifest.load_secondary_manifests();
         for root in &config.roots {
             for (path, secondary) in root.find_secondary_manifests() {
-                self.incorporate_secondary_manifest(Secondary {
+                out.push(Secondary {
                     id: path.render(),
                     path,
                     integration: Integration::Extend,
@@ -1042,6 +1408,17 @@ impl Manifest {
                 });
             }
         }
+        out
+    }
+
+    fn incorporate_secondary_manifests(&mut self, secondaries: Vec<Secondary>) {
+        for secondary in secondaries {
+            self.incorporate_secondary_manifest(secondary);
+        }
+    }
+
+    pub fn load_secondary_manifests(&mut self, config: &Config) {
+        self.incorporate_secondary_manifests(Self::collect_secondary_manifests(config));
     }
 
     pub fn incorporate_secondary_manifest(&mut self, secondary: Secondary) {
@@ -1198,7 +1575,7 @@ mod tests {
         let split = bytes.iter().position(|&b| b == b'\n').unwrap();
         (
             String::from_utf8(bytes[..split].to_vec()).unwrap(),
-            bitcode::decode(&bytes[split + 1..]).unwrap(),
+            Manifest::decode_cache(&bytes[split + 1..]).unwrap(),
         )
     }
 
@@ -1265,7 +1642,7 @@ game:
         Manifest::save_cache(
             &cache,
             "0.0.0:0000000000000000:deadbeef:deadbeef",
-            &bitcode::encode(&stale),
+            &Manifest::encode_cache(&stale),
         )
         .unwrap();
         assert_eq!(expected, Manifest::load_cached(&yaml, &cache).unwrap());
@@ -2662,7 +3039,7 @@ secondary-game:
         // A different valid cached manifest proves the reused body wins over parsing the YAML.
         let cached = Manifest::load_from_string("cached: {}\n").unwrap();
         let mut tampered = format!("{prefix}:{old_stamp}\n").into_bytes();
-        tampered.extend_from_slice(&bitcode::encode(&cached));
+        tampered.extend_from_slice(&Manifest::encode_cache(&cached));
         std::fs::write(&path, tampered).unwrap();
 
         replace_with_new_file(&yaml, "original: {}\n");
@@ -2732,7 +3109,7 @@ secondary-game:
         let valid_header = Manifest::cache_header(&Manifest::content_sha1(b"game: {}\n"), "stamp");
         let parts: Vec<&str> = valid_header.splitn(4, ':').collect();
         assert_eq!(4, parts.len());
-        let body = bitcode::encode(&cached);
+        let body = Manifest::encode_cache(&cached);
         for bad_header in [
             format!("{}-wrong:{}:{}:stamp", parts[0], parts[1], parts[2]),
             format!("{}:{}-wrong:{}:stamp", parts[0], parts[1], parts[2]),
@@ -2744,6 +3121,461 @@ secondary-game:
             assert_eq!(expected, Manifest::load_cached_at(&yaml, &cache, now).unwrap());
             let (header, _) = decode_cache(&std::fs::read(cache.as_std_path_buf().unwrap()).unwrap());
             assert!(header.starts_with(CACHE_PREFIX), "unexpected header: {header}");
+        }
+    }
+
+    #[test]
+    fn cache_round_trips_across_chunk_boundaries() {
+        for count in [0usize, 1, 256, 257, 600] {
+            let mut manifest = Manifest::default();
+            for i in 0..count {
+                let mut files = BTreeMap::new();
+                files.insert(
+                    format!("<home>/存档{i}.dat"),
+                    GameFileEntry {
+                        tags: btree_set![Tag::Save],
+                        when: BTreeSet::new(),
+                    },
+                );
+                manifest.0.insert(
+                    format!("游戏{i}"),
+                    Game {
+                        alias: (i % 5 == 0).then(|| format!("别名{i}")),
+                        files,
+                        steam: SteamMetadata {
+                            id: (i % 3 == 0).then_some(i as u32),
+                        },
+                        notes: if i % 7 == 0 {
+                            vec![Note {
+                                message: format!("笔记{i}"),
+                                source: None,
+                            }]
+                        } else {
+                            vec![]
+                        },
+                        ..Default::default()
+                    },
+                );
+            }
+            let body = Manifest::encode_cache(&manifest);
+            assert_eq!(Some(manifest), Manifest::decode_cache(&body), "count {count}",);
+        }
+    }
+
+    #[test]
+    fn truncated_cache_body_is_rejected_at_every_byte() {
+        let mut manifest = Manifest::default();
+        for i in 0..3 {
+            manifest.0.insert(
+                format!("游戏{i}"),
+                Game {
+                    alias: (i == 1).then(|| s("别名")),
+                    files: BTreeMap::from([(format!("<home>/存档{i}.dat"), GameFileEntry::default())]),
+                    ..Default::default()
+                },
+            );
+        }
+        let body = Manifest::encode_cache(&manifest);
+        for len in 0..body.len() {
+            assert_eq!(None, Manifest::decode_cache(&body[..len]), "truncated to {len}");
+        }
+        assert_eq!(Some(manifest), Manifest::decode_cache(&body));
+    }
+
+    #[test]
+    fn truncated_cache_file_at_every_byte_falls_back_to_yaml() {
+        let dir = tempfile::tempdir().unwrap();
+        let (yaml, cache) = cache_paths(&dir);
+        let content = "game:\n  files:\n    <home>/save.dat: {}\nother: {}\n";
+        yaml.write_with_content(content).unwrap();
+        let expected = Manifest::load_from_string(content).unwrap();
+        Manifest::load_cached_at(&yaml, &cache, SystemTime::now()).unwrap();
+        let path = cache.as_std_path_buf().unwrap();
+        let good = std::fs::read(&path).unwrap();
+        for len in 0..good.len() {
+            std::fs::write(&path, &good[..len]).unwrap();
+            assert_eq!(
+                expected,
+                Manifest::load_cached_at(&yaml, &cache, SystemTime::now()).unwrap(),
+                "truncated to {len}",
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn settled_cache(yaml: &StrictPath, cache: &StrictPath, content: &str) {
+        yaml.write_with_content(content).unwrap();
+        Manifest::load_cached_at(yaml, cache, future_now()).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn expected_with_extensions(content: &str, config: &Config) -> Manifest {
+        let mut manifest = Manifest::load_from_string(content).unwrap();
+        for game in manifest.0.values_mut() {
+            game.sources.insert(Source::Primary);
+        }
+        manifest.with_extensions(config)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_partial_matches_full_for_aliases_and_plain_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let (yaml, cache) = cache_paths(&dir);
+        let content = r#"
+plain:
+  files:
+    <home>/plain.dat: {}
+target:
+  files:
+    <home>/target.dat: {}
+rev:
+  alias: target
+chain-mid:
+  alias: target
+chain-top:
+  alias: chain-mid
+cycle-a:
+  alias: cycle-b
+cycle-b:
+  alias: cycle-a
+broken:
+  alias: missing
+"#;
+        settled_cache(&yaml, &cache, content);
+        let config = Config::default();
+        let full = expected_with_extensions(content, &config);
+        for (requested, expected_names) in [
+            ("plain", vec!["plain"]),
+            ("target", vec!["target", "rev", "chain-mid", "chain-top"]),
+            ("rev", vec!["target", "rev", "chain-mid", "chain-top"]),
+            ("chain-top", vec!["target", "rev", "chain-mid", "chain-top"]),
+            ("cycle-a", vec!["cycle-a", "cycle-b"]),
+            ("broken", vec!["broken"]),
+        ] {
+            let (partial, _) = Manifest::load_partial_at(&yaml, &cache, &config, &[requested.to_string()]).unwrap();
+            for name in expected_names {
+                assert!(partial.0.contains_key(name), "{requested} missing {name}");
+                assert_eq!(full.0.get(name), partial.0.get(name), "{requested}: {name}");
+            }
+            for (name, game) in &partial.0 {
+                assert_eq!(full.0.get(name), Some(game), "{requested}: {name}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_partial_matches_full_with_custom_games_and_secondary_manifests() {
+        use crate::resource::config::SecondaryManifestConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (yaml, cache) = cache_paths(&dir);
+        let content = r#"
+game:
+  files:
+    <home>/primary.dat: {}
+over:
+  files:
+    <home>/old.dat: {}
+keep:
+  files:
+    <home>/keep.dat: {}
+"#;
+        settled_cache(&yaml, &cache, content);
+
+        let extend_path = StrictPath::from(dir.path().join("secondary-extend.yaml"));
+        std::fs::write(
+            extend_path.as_std_path_buf().unwrap(),
+            r#"
+game:
+  files:
+    <home>/secondary-extend.dat: {}
+from-secondary:
+  files:
+    <home>/secondary-new.dat: {}
+"#,
+        )
+        .unwrap();
+        let override_path = StrictPath::from(dir.path().join("secondary-override.yaml"));
+        std::fs::write(
+            override_path.as_std_path_buf().unwrap(),
+            r#"
+over:
+  files:
+    <home>/secondary-override.dat: {}
+override-new:
+  files:
+    <home>/override-new.dat: {}
+"#,
+        )
+        .unwrap();
+
+        let mut config = Config::default();
+        config.manifest.secondary = vec![
+            SecondaryManifestConfig::Local {
+                path: extend_path,
+                enable: true,
+                integration: Integration::Extend,
+            },
+            SecondaryManifestConfig::Local {
+                path: override_path,
+                enable: true,
+                integration: Integration::Override,
+            },
+        ];
+        config.custom_games = vec![
+            CustomGame {
+                name: s("game"),
+                integration: Integration::Extend,
+                alias: Some(s("renamed")),
+                files: vec![s("<home>/custom-extend.dat")],
+                ..Default::default()
+            },
+            CustomGame {
+                name: s("over"),
+                integration: Integration::Override,
+                alias: Some(s("over-custom-alias")),
+                files: vec![s("<home>/custom-override.dat")],
+                ..Default::default()
+            },
+            CustomGame {
+                name: s("custom-new"),
+                files: vec![s("<home>/custom-new.dat")],
+                ..Default::default()
+            },
+            CustomGame {
+                name: s("ignored"),
+                ignore: true,
+                files: vec![s("<home>/ignored.dat")],
+                ..Default::default()
+            },
+        ];
+
+        let full = expected_with_extensions(content, &config);
+        let (partial, _) = Manifest::load_partial_at(&yaml, &cache, &config, &[s("keep"), s("game")]).unwrap();
+
+        for name in ["game", "over", "keep", "from-secondary", "override-new", "custom-new"] {
+            assert!(partial.0.contains_key(name), "missing {name}");
+            assert_eq!(full.0.get(name), partial.0.get(name), "{name}");
+        }
+        assert!(!partial.0.contains_key("ignored"));
+        for (name, game) in &partial.0 {
+            assert_eq!(full.0.get(name), Some(game), "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_partial_rejects_stale_empty_and_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let (yaml, cache) = cache_paths(&dir);
+        let content = "game:\n  files:\n    <home>/save.dat: {}\n";
+        let config = Config::default();
+        let names = vec![s("game")];
+        settled_cache(&yaml, &cache, content);
+        assert!(Manifest::load_partial_at(&yaml, &cache, &config, &names).is_some());
+
+        let mut disabled = Config::default();
+        disabled.manifest.enable = false;
+        assert!(Manifest::load_partial_at(&yaml, &cache, &disabled, &names).is_none());
+        assert!(Manifest::load_partial_at(&yaml, &cache, &config, &[]).is_none());
+
+        yaml.write_with_content("other: {}\n").unwrap();
+        assert!(Manifest::load_partial_at(&yaml, &cache, &config, &names).is_none());
+
+        settled_cache(&yaml, &cache, content);
+        let path = cache.as_std_path_buf().unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let split = bytes.iter().position(|&b| b == b'\n').unwrap();
+        let header = String::from_utf8(bytes[..split].to_vec()).unwrap();
+        let (prefix, _) = header.rsplit_once(':').unwrap();
+        let mut empty_stamp = format!("{prefix}:\n").into_bytes();
+        empty_stamp.extend_from_slice(&bytes[split + 1..]);
+        std::fs::write(&path, empty_stamp).unwrap();
+        assert!(Manifest::load_partial_at(&yaml, &cache, &config, &names).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_partial_rejects_every_cache_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (yaml, cache) = cache_paths(&dir);
+        let content = "game:\n  files:\n    <home>/save.dat: {}\nother: {}\n";
+        settled_cache(&yaml, &cache, content);
+        let config = Config::default();
+        let names = vec![s("game")];
+        assert!(Manifest::load_partial_at(&yaml, &cache, &config, &names).is_some());
+
+        let path = cache.as_std_path_buf().unwrap();
+        let good = std::fs::read(&path).unwrap();
+        for len in 0..good.len() {
+            std::fs::write(&path, &good[..len]).unwrap();
+            assert!(
+                Manifest::load_partial_at(&yaml, &cache, &config, &names).is_none(),
+                "truncated to {len}",
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_partial_matches_full_across_chunk_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let (yaml, cache) = cache_paths(&dir);
+        let mut content = String::new();
+        for i in 0..700 {
+            content.push_str(&format!("game-{i:03}:\n  files:\n    <home>/save{i:03}.dat: {{}}\n"));
+        }
+        settled_cache(&yaml, &cache, &content);
+        let config = Config::default();
+        let full = expected_with_extensions(&content, &config);
+        let positions = [0usize, 255, 256, 511, 512, 699];
+        for pos in positions {
+            let name = format!("game-{pos:03}");
+            assert!(full.0.contains_key(&name));
+            let (partial, _) = Manifest::load_partial_at(&yaml, &cache, &config, &[name.clone()]).unwrap();
+            assert_eq!(full.0.get(&name), partial.0.get(&name), "{name}");
+        }
+        let names: Vec<String> = positions.iter().map(|pos| format!("game-{pos:03}")).collect();
+        let (partial, _) = Manifest::load_partial_at(&yaml, &cache, &config, &names).unwrap();
+        for name in &names {
+            assert_eq!(full.0.get(name), partial.0.get(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn decode_cache_rejects_unsorted_and_duplicate_titles() {
+        for (titles, title_ends) in [("ba", vec![1u32, 2]), ("aa", vec![1u32, 2])] {
+            let chunk_bytes = bitcode::encode(&vec![Game::default(), Game::default()]);
+            let index = CacheIndex {
+                titles,
+                title_ends,
+                aliases: vec![],
+                chunk_ends: vec![chunk_bytes.len() as u32],
+            };
+            let index = bitcode::encode(&index);
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&(index.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&index);
+            bytes.extend_from_slice(&chunk_bytes);
+            assert_eq!(None, Manifest::decode_cache(&bytes), "titles {titles}");
+        }
+    }
+
+    #[test]
+    fn blank_title_round_trips() {
+        let mut manifest = Manifest(btree_map! {
+            s(""): Game {
+                files: btree_map! { s("<home>/blank.dat"): GameFileEntry::default() },
+                ..Default::default()
+            },
+        });
+        for i in 0..256 {
+            manifest.0.insert(format!("game-{i:03}"), Game::default());
+        }
+        let body = Manifest::encode_cache(&manifest);
+        assert_eq!(Some(manifest), Manifest::decode_cache(&body));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_full_reads_open_cache_after_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let (yaml, cache) = cache_paths(&dir);
+        let content = "game:\n  files:\n    <home>/save.dat: {}\nother: {}\n";
+        settled_cache(&yaml, &cache, content);
+        let config = Config::default();
+        let (partial, snapshot) = Manifest::load_partial_at(&yaml, &cache, &config, &[s("game")]).unwrap();
+        assert_eq!(partial.0.len(), 1);
+
+        let replacement = Manifest::load_from_string("replacement: {}\n").unwrap();
+        Manifest::save_cache(
+            &cache,
+            "0.0.0:0000000000000000:replaced:replaced",
+            &Manifest::encode_cache(&replacement),
+        )
+        .unwrap();
+        yaml.write_with_content("replacement: {}\n").unwrap();
+
+        let expected = expected_with_extensions(content, &config);
+        assert_eq!(Some(expected), snapshot.load_full(&config));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_full_rejects_damaged_unrequested_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let (yaml, cache) = cache_paths(&dir);
+        let mut content = String::new();
+        for i in 0..300 {
+            content.push_str(&format!("game-{i:03}:\n  files:\n    <home>/save{i:03}.dat: {{}}\n"));
+        }
+        settled_cache(&yaml, &cache, &content);
+
+        let good = std::fs::read(cache.as_std_path_buf().unwrap()).unwrap();
+        let split = good.iter().position(|&b| b == b'\n').unwrap();
+        let header = String::from_utf8(good[..split].to_vec()).unwrap();
+        let mut body = good[split + 1..].to_vec();
+        let index_len = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
+        let chunks_start = 4 + index_len;
+        let first_chunk_end = {
+            let index: CacheIndex<'_> = bitcode::decode(&body[4..chunks_start]).unwrap();
+            index.chunk_ends[0] as usize
+        };
+        assert!(chunks_start + first_chunk_end < body.len());
+        body[chunks_start + first_chunk_end..].fill(0);
+        Manifest::save_cache(&cache, &header, &body).unwrap();
+
+        let config = Config::default();
+        let (partial, snapshot) = Manifest::load_partial_at(&yaml, &cache, &config, &[s("game-000")]).unwrap();
+        assert!(partial.0.contains_key("game-000"));
+        assert_eq!(None, snapshot.load_full(&config));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_partial_follows_alias_chain_through_custom_and_secondary() {
+        use crate::resource::config::SecondaryManifestConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (yaml, cache) = cache_paths(&dir);
+        let content = r#"
+seed:
+  alias: custom-mid
+target:
+  files:
+    <home>/target.dat: {}
+"#;
+        settled_cache(&yaml, &cache, content);
+
+        let secondary_path = StrictPath::from(dir.path().join("secondary.yaml"));
+        std::fs::write(
+            secondary_path.as_std_path_buf().unwrap(),
+            "secondary-mid:\n  alias: target\n",
+        )
+        .unwrap();
+        let mut config = Config::default();
+        config.manifest.secondary = vec![SecondaryManifestConfig::Local {
+            path: secondary_path,
+            enable: true,
+            integration: Integration::Extend,
+        }];
+        config.custom_games = vec![CustomGame {
+            name: s("custom-mid"),
+            alias: Some(s("secondary-mid")),
+            files: vec![s("<home>/custom.dat")],
+            ..Default::default()
+        }];
+
+        let full = expected_with_extensions(content, &config);
+        let (partial, _) = Manifest::load_partial_at(&yaml, &cache, &config, &[s("seed")]).unwrap();
+        for name in ["seed", "target", "custom-mid", "secondary-mid"] {
+            assert!(partial.0.contains_key(name), "missing {name}");
+            assert_eq!(full.0.get(name), partial.0.get(name), "{name}");
+        }
+        for (name, game) in &partial.0 {
+            assert_eq!(full.0.get(name), Some(game), "{name}");
         }
     }
 
