@@ -5,7 +5,7 @@ pub(crate) mod ui;
 use std::{
     collections::{BTreeSet, HashSet},
     process::Command,
-    sync::atomic::Ordering,
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -30,11 +30,12 @@ use crate::{
         ResourceFile, SaveableResourceFile,
         cache::Cache,
         config::{AutomaticBackup, BackupFormat, BackupFormats, Config, ZipCompression},
-        manifest::Manifest,
+        manifest::{Manifest, ManifestSnapshot},
     },
     scan::{
-        BackupId, DuplicateDetector, Launchers, OperationStepDecision, ScanKind, SteamShortcuts, TitleFinder,
-        TitleQuery, layout::BackupLayout, prepare_backup_target, scan_game_for_backup, semantic,
+        BackupId, DuplicateDetector, Launchers, OperationStepDecision, ScanKind, SteamShortcuts, SteamUserdataIndex,
+        TitleFinder, TitleQuery, layout::BackupLayout, prepare_backup_target, scan_game_for_backup_with_steam_index,
+        semantic,
     },
     watch, wrap,
 };
@@ -96,23 +97,64 @@ fn render_schema(format: parse::SerializationFormat, kind: &parse::SchemaSubcomm
     }
 }
 
+/// If possible, load only the data relevant to `games`, keeping a snapshot to load the same version in full later.
+fn load_manifest_for_games(
+    config: &Config,
+    cache: &mut Cache,
+    no_manifest_update: bool,
+    try_manifest_update: bool,
+    games: &[String],
+) -> Result<(Arc<Manifest>, Option<ManifestSnapshot>), Error> {
+    if !no_manifest_update {
+        update_manifest(config, cache, try_manifest_update)?;
+    }
+    if let Some((manifest, snapshot)) = Manifest::load_partial(config, games) {
+        return Ok((Arc::new(manifest), Some(snapshot)));
+    }
+    let manifest = load_current_manifest(config, no_manifest_update || try_manifest_update)?;
+    Ok((Arc::new(manifest), None))
+}
+
+fn update_manifest(config: &Config, cache: &mut Cache, tolerate_errors: bool) -> Result<(), Error> {
+    match Manifest::update_mut(config, cache, false) {
+        Err(e) if tolerate_errors => {
+            eprintln!("{}", TRANSLATOR.handle_error(&e));
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+fn load_current_manifest(config: &Config, tolerate_errors: bool) -> Result<Manifest, Error> {
+    let manifest = match Manifest::load() {
+        Err(_) if tolerate_errors => Manifest::default(),
+        result => result?,
+    };
+    Ok(manifest.with_extensions(config))
+}
+
+fn title_finder_for_manifest(
+    config: &Config,
+    manifest: &Arc<Manifest>,
+    snapshot: Option<ManifestSnapshot>,
+    restorables: BTreeSet<String>,
+) -> TitleFinder {
+    match snapshot {
+        Some(snapshot) => TitleFinder::partial(config, Arc::clone(manifest), snapshot, restorables),
+        None => TitleFinder::lazy(config, Arc::clone(manifest), restorables),
+    }
+}
+
 fn load_manifest(
     config: &Config,
     cache: &mut Cache,
     no_manifest_update: bool,
     try_manifest_update: bool,
 ) -> Result<Manifest, Error> {
-    if no_manifest_update {
-        Ok(Manifest::load().unwrap_or_default().with_extensions(config))
-    } else if try_manifest_update {
-        if let Err(e) = Manifest::update_mut(config, cache, false) {
-            eprintln!("{}", TRANSLATOR.handle_error(&e));
-        }
-        Ok(Manifest::load().unwrap_or_default().with_extensions(config))
-    } else {
-        Manifest::update_mut(config, cache, false)?;
-        Manifest::load().map(|x| x.with_extensions(config))
+    if !no_manifest_update {
+        update_manifest(config, cache, try_manifest_update)?;
     }
+    load_current_manifest(config, no_manifest_update || try_manifest_update)
 }
 
 fn parse_game(game: Option<String>) -> Option<String> {
@@ -231,15 +273,21 @@ fn watch_backup_notification(
     DesktopNotification::new(title, games.join(", "))
 }
 
+enum Invocation<'a> {
+    Direct,
+    Wrapped,
+    Watched(&'a mut WatchBackupSummary),
+}
+
 pub fn run(sub: Subcommand, no_manifest_update: bool, try_manifest_update: bool, config: Config) -> Result<(), Error> {
-    run_inner(sub, no_manifest_update, try_manifest_update, None, config)
+    run_inner(sub, no_manifest_update, try_manifest_update, Invocation::Direct, config)
 }
 
 fn run_inner(
     sub: Subcommand,
     no_manifest_update: bool,
     try_manifest_update: bool,
-    mut watch_summary: Option<&mut WatchBackupSummary>,
+    mut invocation: Invocation<'_>,
     mut config: Config,
 ) -> Result<(), Error> {
     if let Some(threads) = get_threads_from_env().or(config.runtime.threads) {
@@ -248,6 +296,7 @@ fn run_inner(
     let mut cache = Cache::load().unwrap_or_default().migrate_config(&mut config);
     TRANSLATOR.set_language(config.language);
     let mut failed = false;
+    let mut manifest_data = None;
     let mut duplicate_detector = DuplicateDetector::default();
 
     log::debug!("Config on startup: {config:?}");
@@ -278,7 +327,8 @@ fn run_inner(
 
             let mut reporter = if api { Reporter::json() } else { Reporter::standard() };
 
-            let manifest = load_manifest(&config, &mut cache, no_manifest_update, try_manifest_update)?;
+            let (manifest, manifest_snapshot) =
+                load_manifest_for_games(&config, &mut cache, no_manifest_update, try_manifest_update, &games)?;
 
             let backup_dir = match path {
                 None => config.backup.path.clone(),
@@ -301,7 +351,8 @@ fn run_inner(
             }
 
             let layout = BackupLayout::new(backup_dir.clone());
-            let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
+            let title_finder =
+                title_finder_for_manifest(&config, &manifest, manifest_snapshot, layout.restorable_game_set());
 
             let games_specified = !games.is_empty();
             let games = match evaluate_games(|| manifest.primary_titles(), games, &title_finder) {
@@ -313,11 +364,18 @@ fn run_inner(
                 }
             };
 
+            let title_finder = if games_specified {
+                title_finder.for_subjects(&games)
+            } else {
+                title_finder
+            };
+
             let launchers = Launchers::scan(&roots, &manifest, &games, &title_finder, None);
             let filter = config.backup.filter.clone();
             let toggled_paths = config.backup.toggled_paths.clone();
             let toggled_registry = config.backup.toggled_registry.clone();
             let steam_shortcuts = SteamShortcuts::scan(&title_finder);
+            let steam_userdata_index = SteamUserdataIndex::new(&roots, &app_dir());
             let prefix_candidates =
                 semantic::PrefixCandidates::new(&config, &manifest, &roots, &launchers, &steam_shortcuts, &games);
 
@@ -405,7 +463,7 @@ fn run_inner(
                     return None;
                 }
 
-                let scan_info = scan_game_for_backup(
+                let scan_info = scan_game_for_backup_with_steam_index(
                     game,
                     name,
                     &roots,
@@ -420,6 +478,7 @@ fn run_inner(
                     config.restore.reverse_redirects,
                     &steam_shortcuts,
                     config.backup.only_constructive,
+                    Some(&steam_userdata_index),
                 );
                 let ignored = !&config.is_game_enabled_for_backup(name) && !games_specified && !include_disabled;
                 let decision = if ignored {
@@ -515,7 +574,7 @@ fn run_inner(
                     );
                     if sync_result.is_err() {
                         reporter.trip_cloud_sync_failed();
-                        if let Some(summary) = watch_summary.as_deref_mut() {
+                        if let Invocation::Watched(summary) = &mut invocation {
                             summary.cloud_sync_failed = true;
                         }
                     }
@@ -549,7 +608,7 @@ fn run_inner(
             }
 
             for (name, scan_info, backup_info, decision) in &info {
-                if let Some(summary) = watch_summary.as_deref_mut()
+                if let Invocation::Watched(summary) = &mut invocation
                     && let Some(backup_info) = backup_info.as_ref()
                 {
                     if backup_info.successful() {
@@ -570,6 +629,7 @@ fn run_inner(
                 }
             }
             reporter.print(&backup_dir);
+            manifest_data = Some((manifest, title_finder));
         }
         Subcommand::Restore {
             preview,
@@ -613,8 +673,9 @@ fn run_inner(
             }
             let backup_id = backup.as_ref().map(|x| BackupId::Named(x.clone()));
 
-            let manifest = load_manifest(&config, &mut cache, true, false).unwrap_or_default();
-            let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
+            let (manifest, manifest_snapshot) = load_manifest_for_games(&config, &mut cache, true, false, &games)?;
+            let title_finder =
+                title_finder_for_manifest(&config, &manifest, manifest_snapshot, layout.restorable_game_set());
 
             let games_specified = !games.is_empty();
             let games = match evaluate_games(|| layout.restorable_game_set(), games, &title_finder) {
@@ -624,6 +685,11 @@ fn run_inner(
                     reporter.print_failure();
                     return Err(Error::CliUnrecognizedGames { games });
                 }
+            };
+            let title_finder = if games_specified {
+                title_finder.for_subjects(&games)
+            } else {
+                title_finder
             };
             let prefix_candidates = semantic::PrefixCandidates::scan(&config, &manifest, &title_finder, &games);
 
@@ -801,6 +867,7 @@ fn run_inner(
                 }
             }
             reporter.print(&restore_dir);
+            manifest_data = Some((manifest, title_finder));
         }
         Subcommand::Complete { shell } => {
             let clap_shell = match shell {
@@ -838,8 +905,10 @@ fn run_inner(
                 };
 
                 let layout = BackupLayout::new(restore_dir.clone());
-                let manifest = load_manifest(&config, &mut cache, true, false).unwrap_or_default();
-                let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
+                let (manifest, manifest_snapshot) =
+                    load_manifest_for_games(&config, &mut cache, true, false, std::slice::from_ref(&game))?;
+                let title_finder =
+                    title_finder_for_manifest(&config, &manifest, manifest_snapshot, layout.restorable_game_set());
 
                 let Some(game) = title_finder.find_one_by_name(&game) else {
                     return Err(Error::GameIsUnrecognized);
@@ -857,7 +926,8 @@ fn run_inner(
                 if let Some(comment) = comment {
                     layout.set_backup_comment(&backup, &comment);
                 }
-                return layout.save();
+                layout.save()?;
+                manifest_data = Some((manifest, title_finder));
             }
             None => {
                 let games = parse_games(games);
@@ -871,16 +941,23 @@ fn run_inner(
                 };
 
                 let layout = BackupLayout::new(restore_dir.clone());
-                let manifest = load_manifest(&config, &mut cache, true, false).unwrap_or_default();
-                let title_finder = TitleFinder::new(&config, &manifest, layout.restorable_game_set());
-
-                let games = match evaluate_games(|| layout.restorable_game_set(), games, &title_finder) {
-                    Ok(games) => games,
-                    Err(games) => {
-                        reporter.trip_unknown_games(games.clone());
-                        reporter.print_failure();
-                        return Err(Error::CliUnrecognizedGames { games });
-                    }
+                let games = if games.is_empty() {
+                    layout.restorable_game_set().into_iter().collect()
+                } else {
+                    let (manifest, manifest_snapshot) =
+                        load_manifest_for_games(&config, &mut cache, true, false, &games)?;
+                    let title_finder =
+                        title_finder_for_manifest(&config, &manifest, manifest_snapshot, layout.restorable_game_set());
+                    let games = match evaluate_games(BTreeSet::new, games, &title_finder) {
+                        Ok(games) => games,
+                        Err(games) => {
+                            reporter.trip_unknown_games(games.clone());
+                            reporter.print_failure();
+                            return Err(Error::CliUnrecognizedGames { games });
+                        }
+                    };
+                    manifest_data = Some((manifest, title_finder));
+                    games
                 };
 
                 let info: Vec<_> = games
@@ -1336,7 +1413,7 @@ fn run_inner(
                     break 'restore;
                 }
 
-                if let Err(err) = run(
+                if let Err(err) = run_inner(
                     Subcommand::Restore {
                         games: vec![game_name.clone()],
                         force: true,
@@ -1355,6 +1432,7 @@ fn run_inner(
                     },
                     no_manifest_update,
                     try_manifest_update,
+                    Invocation::Wrapped,
                     config.clone(),
                 ) {
                     log::error!("Wrap failed to restore game {:?} with: {:?}", wrap_game_info, err);
@@ -1403,7 +1481,7 @@ fn run_inner(
                     break 'backup;
                 }
 
-                if let Err(err) = run(
+                if let Err(err) = run_inner(
                     Subcommand::Backup {
                         games: vec![game_name.clone()],
                         force: true,
@@ -1427,6 +1505,7 @@ fn run_inner(
                     },
                     no_manifest_update,
                     try_manifest_update,
+                    Invocation::Wrapped,
                     config.clone(),
                 ) {
                     log::error!("Wrap failed to back up with: {:#?}", err);
@@ -1587,7 +1666,7 @@ fn run_inner(
                             },
                             true,
                             false,
-                            Some(&mut summary),
+                            Invocation::Watched(&mut summary),
                             config.clone(),
                         ) {
                             Ok(()) => false,
@@ -1646,7 +1725,14 @@ fn run_inner(
             unreachable!("`gui` command must be handled in main");
         }
     }
-    if failed { Err(Error::SomeEntriesFailed) } else { Ok(()) }
+    if failed {
+        return Err(Error::SomeEntriesFailed);
+    }
+    if matches!(invocation, Invocation::Direct) {
+        // The process exits next; freeing the manifest and title finder would cost tens of milliseconds.
+        std::mem::forget(manifest_data);
+    }
+    Ok(())
 }
 
 fn configure_cloud(config: &mut Config, remote: Remote) -> Result<(), Error> {
@@ -1852,6 +1938,48 @@ mod tests {
                 &finder,
             ),
         );
+    }
+
+    #[test]
+    fn evaluate_games_lazy_matches_eager() {
+        let manifest = Arc::new(
+            Manifest::load_from_string(
+                r#"
+                Game A: {}
+                Game B: {}
+                Alias A:
+                  alias: Game A
+                Alias B:
+                  alias: Alias A
+                "#,
+            )
+            .unwrap(),
+        );
+        let config = Config::default();
+        let eager = TitleFinder::new(&config, &manifest, BTreeSet::new());
+        let lazy = TitleFinder::lazy(&config, Arc::clone(&manifest), BTreeSet::new());
+        let unused = || -> BTreeSet<String> { panic!("named requests should not build the default set") };
+
+        let ok_requests = vec![
+            "Game B".to_string(),
+            "Alias B".to_string(),
+            "Game A".to_string(),
+            "Alias A".to_string(),
+        ];
+        let err_requests = vec![
+            "Game A".to_string(),
+            "Unknown Z".to_string(),
+            "Unknown A".to_string(),
+            "Unknown Z".to_string(),
+        ];
+
+        let lazy_ok = evaluate_games(unused, ok_requests.clone(), &lazy);
+        assert_eq!(Ok(vec!["Game A".to_string(), "Game B".to_string()]), lazy_ok);
+        assert_eq!(evaluate_games(unused, ok_requests, &eager), lazy_ok);
+
+        let lazy_err = evaluate_games(unused, err_requests.clone(), &lazy);
+        assert_eq!(Err(vec!["Unknown A".to_string(), "Unknown Z".to_string()]), lazy_err);
+        assert_eq!(evaluate_games(unused, err_requests, &eager), lazy_err);
     }
 
     #[test]
