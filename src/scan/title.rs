@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry},
     sync::{Arc, LazyLock, OnceLock},
 };
 
@@ -59,6 +59,8 @@ pub struct TitleFinder {
     lutris_ids: OnceLock<HashMap<String, String>>,
     normalized: OnceLock<HashMap<String, String>>,
     aliases: OnceLock<HashMap<String, String>>,
+    subjects: Option<Vec<String>>,
+    subject_keys: OnceLock<HashSet<String>>,
 }
 
 impl TitleFinder {
@@ -74,6 +76,8 @@ impl TitleFinder {
             lutris_ids: OnceLock::from(manifest.map_lutris_ids_to_names()),
             aliases: OnceLock::from(manifest.aliases()),
             games: OnceLock::from(games),
+            subjects: None,
+            subject_keys: OnceLock::new(),
         }
     }
 
@@ -84,6 +88,48 @@ impl TitleFinder {
             restorables,
             ..Default::default()
         }
+    }
+
+    /// Allow skipping normalized matches that cannot resolve to one of these primary titles.
+    /// This avoids normalizing every known title when only a few games matter.
+    /// Matches for the subjects themselves are unaffected.
+    pub fn for_subjects(self, subjects: &[String]) -> Self {
+        Self {
+            subjects: Some(subjects.to_vec()),
+            subject_keys: OnceLock::new(),
+            ..self
+        }
+    }
+
+    fn may_normalize_to_subject(&self, names: &[String]) -> bool {
+        let Some(subjects) = &self.subjects else {
+            return true;
+        };
+        if self.normalized.get().is_some() {
+            return true;
+        }
+        let keys = self.subject_keys.get_or_init(|| {
+            let aliases = self
+                .manifest
+                .0
+                .iter()
+                .filter(|(_, game)| game.alias.is_some())
+                .filter(|(name, _)| self.manifest.resolve_alias(name).is_some_and(|x| subjects.contains(&x)))
+                .map(|(name, _)| name);
+            subjects.iter().chain(aliases).map(|x| normalize_title(x)).collect()
+        });
+        // An unrelated earlier name can take precedence over a subject, so this must consider all names together.
+        names.iter().any(|name| keys.contains(&normalize_title(name)))
+    }
+
+    fn normalized_titles(&self) -> &HashMap<String, String> {
+        self.normalized
+            .get_or_init(|| Self::build_normalized(self.manifest.0.keys().chain(self.restorables.iter())))
+    }
+
+    /// Whether any title matches, even if it is not one of the subjects.
+    pub fn recognizes_normalized_name(&self, name: &str) -> bool {
+        self.is_known(name) || self.normalized_titles().contains_key(&normalize_title(name))
     }
 
     fn build_games(
@@ -275,15 +321,10 @@ impl TitleFinder {
                     }
                 }
 
-                if normalized {
+                if normalized && self.may_normalize_to_subject(&names) {
                     for name in &names {
                         let key = normalize_title(name);
-                        if let Some(found) = self
-                            .normalized
-                            .get_or_init(|| {
-                                Self::build_normalized(self.manifest.0.keys().chain(self.restorables.iter()))
-                            })
-                            .get(&key)
+                        if let Some(found) = self.normalized_titles().get(&key)
                             && self.eligible(found, backup, restore)
                         {
                             let score = strsim::jaro_winkler(found, &key);
@@ -1415,5 +1456,102 @@ mod tests {
         assert!(finder.lutris_ids.get().is_none());
         assert!(finder.aliases.get().is_none());
         assert!(finder.games.get().is_none());
+    }
+
+    #[test]
+    fn subject_finder_keeps_every_match_for_the_subject() {
+        let manifest = Manifest::load_from_string(
+            r#"
+            "Foo Bar": {}
+            "Foo Bar: Definitive Edition": {}
+            "FOO BAR": {}
+            Star: {}
+            "Star Alias":
+              alias: Star
+            "Chain A":
+              alias: "Chain B"
+            "Chain B":
+              alias: Star
+            "Cycle A":
+              alias: "Cycle B"
+            "Cycle B":
+              alias: "Cycle A"
+            Other: {}
+            "#,
+        )
+        .unwrap();
+        let restorables = btree_set!["Restore Only".to_string(), "foo bar (2020)".to_string()];
+        let config = Config::default();
+        let manifest = std::sync::Arc::new(manifest);
+        let lazy = || TitleFinder::lazy(&config, manifest.clone(), restorables.clone());
+        let full = lazy();
+
+        let raw: Vec<String> = [
+            "foo bar",
+            "Foo Bar (1999)",
+            "FOO BAR: Game of the Year Edition",
+            "star (2020)",
+            "STAR ALIAS",
+            "chain a",
+            "chain b",
+            "cycle a",
+            "restore only",
+            "other",
+            "Unknown",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let queries: Vec<Vec<String>> = raw
+            .iter()
+            .map(|x| vec![x.clone()])
+            .chain(
+                raw.iter()
+                    .cartesian_product(&raw)
+                    .map(|(a, b)| vec![a.clone(), b.clone()]),
+            )
+            .collect();
+
+        for subject in manifest.primary_titles().into_iter().chain(restorables.clone()) {
+            for names in &queries {
+                let query = TitleQuery {
+                    names: names.clone(),
+                    normalized: true,
+                    ..Default::default()
+                };
+                let expected = full.find_one(query.clone()).filter(|x| *x == subject);
+                // A new finder each time, because a match builds the full index.
+                let actual = lazy()
+                    .for_subjects(std::slice::from_ref(&subject))
+                    .find_one(query)
+                    .filter(|x| *x == subject);
+                assert_eq!(expected, actual, "subject: {subject}, names: {names:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn subject_finder_only_normalizes_all_titles_for_relevant_names() {
+        let manifest = Manifest::load_from_string(
+            r#"
+            Star: {}
+            "Star Alias":
+              alias: Star
+            Other: {}
+            "#,
+        )
+        .unwrap();
+        let finder = TitleFinder::lazy(&Config::default(), std::sync::Arc::new(manifest), Default::default())
+            .for_subjects(&["Star".to_string()]);
+
+        assert_eq!(None, finder.find_one_by_normalized_name("other (2020)"));
+        assert_eq!(None, finder.find_one_by_normalized_name("Unknown"));
+        assert!(finder.normalized.get().is_none());
+
+        assert_eq!(
+            Some("Star".to_string()),
+            finder.find_one_by_normalized_name("star alias (2020)")
+        );
+        assert!(finder.normalized.get().is_some());
     }
 }
