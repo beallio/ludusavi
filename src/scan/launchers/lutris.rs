@@ -82,19 +82,16 @@ impl Pending {
     }
 
     pub fn evaluate(self, title_finder: &TitleFinder) -> Option<(String, LauncherGame)> {
-        let mut title = None;
-        if let Some(slug) = self.slug {
-            title = title_finder.find_one(TitleQuery {
-                lutris_id: Some(slug),
-                ..Default::default()
-            });
+        // A query without criteria would match every game.
+        if self.slug.is_none() && self.name.is_none() {
+            return None;
         }
-        if title.is_none()
-            && let Some(name) = self.name
-        {
-            title = title_finder.find_one_by_normalized_name(&name);
-        }
-        let title = title?;
+        let title = title_finder.find_one(TitleQuery {
+            lutris_id: self.slug,
+            names: self.name.into_iter().collect(),
+            normalized: true,
+            ..Default::default()
+        })?;
 
         let platform = if self.prefix.is_some() && self.platform.is_none() {
             Some(Os::Windows)
@@ -598,6 +595,75 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(None, unmatched.evaluate(&finder));
+    }
+
+    #[test]
+    fn pending_evaluate_ignores_entry_without_slug_or_name() {
+        let pending = Pending {
+            install_dir: Some(StrictPath::new("/games/unknown")),
+            ..Default::default()
+        };
+        assert_eq!(None, pending.evaluate(&title_finder()));
+    }
+
+    #[test]
+    fn pending_evaluate_delegates_when_slug_belongs_to_unrelated_game() {
+        let full_manifest = std::sync::Arc::new(
+            Manifest::load_from_string(
+                r#"
+                Subject:
+                  files:
+                    <base>/file1.txt: {}
+                Unrelated:
+                  id:
+                    lutris: shared-slug
+                  files:
+                    <base>/file1.txt: {}
+                "#,
+            )
+            .unwrap(),
+        );
+        let partial_manifest = std::sync::Arc::new(
+            Manifest::load_from_string(
+                r#"
+                Subject:
+                  files:
+                    <base>/file1.txt: {}
+                "#,
+            )
+            .unwrap(),
+        );
+
+        let mut partial = TitleFinder::partial_for_test(&Default::default(), partial_manifest, Default::default());
+        partial.full = std::sync::OnceLock::from(Box::new(TitleFinder::lazy(
+            &Default::default(),
+            std::sync::Arc::clone(&full_manifest),
+            Default::default(),
+        )));
+        let expected_finder = TitleFinder::lazy(&Default::default(), full_manifest, Default::default())
+            .for_subjects(&["Subject".to_string()]);
+        let actual_finder = partial.for_subjects(&["Subject".to_string()]);
+
+        let pending = Pending {
+            name: Some("Subject".to_string()),
+            slug: Some("shared-slug".to_string()),
+            ..Default::default()
+        };
+        let expected = pending.clone().evaluate(&expected_finder);
+        let actual = pending.evaluate(&actual_finder);
+
+        assert_eq!(
+            Some((
+                "Unrelated".to_string(),
+                LauncherGame {
+                    install_dir: None,
+                    prefix: None,
+                    platform: None,
+                },
+            )),
+            expected,
+        );
+        assert_eq!(expected, actual);
     }
 
     #[test]

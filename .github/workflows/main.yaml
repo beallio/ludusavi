@@ -1,6 +1,11 @@
 on:
-  - push
-  - pull_request
+  push:
+    # Other branches are covered by their pull requests.
+    branches:
+      - master
+    tags:
+      - '**'
+  pull_request:
 
 name: Main
 

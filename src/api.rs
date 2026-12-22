@@ -7,8 +7,9 @@ use crate::{
     prelude::{Error, app_dir},
     report,
     scan::{
-        BackupId, DuplicateDetector, Launchers, OperationStepDecision, ScanKind, SteamShortcuts, TitleFinder,
-        TitleMatch, layout::BackupLayout, prepare_backup_target, scan_game_for_backup, semantic,
+        BackupId, DuplicateDetector, Launchers, OperationStepDecision, ScanKind, SteamShortcuts, SteamUserdataIndex,
+        TitleFinder, TitleMatch, layout::BackupLayout, prepare_backup_target, scan_game_for_backup_with_steam_index,
+        semantic,
     },
 };
 
@@ -141,6 +142,7 @@ impl Ludusavi {
 
         let mut duplicate_detector = DuplicateDetector::default();
         let launchers = Launchers::scan(&roots, &self.manifest, &games, &self.title_finder, None);
+        let steam_userdata_index = SteamUserdataIndex::new(&roots, &app_dir());
         let prefix_candidates = semantic::PrefixCandidates::new(
             &self.config,
             &self.manifest,
@@ -223,7 +225,7 @@ impl Ludusavi {
                 return None;
             }
 
-            let scan_info = scan_game_for_backup(
+            let scan_info = scan_game_for_backup_with_steam_index(
                 game,
                 name,
                 &roots,
@@ -238,6 +240,7 @@ impl Ludusavi {
                 self.config.restore.reverse_redirects,
                 &self.steam_shortcuts,
                 self.config.backup.only_constructive,
+                Some(&steam_userdata_index),
             );
             let ignored = !&self.config.is_game_enabled_for_backup(name) && !games_specified && !include_disabled;
             let decision = if ignored {
@@ -615,31 +618,9 @@ fn evaluate_games(
     requested: Vec<String>,
     title_finder: &TitleFinder,
 ) -> Result<Vec<String>, Error> {
-    if requested.is_empty() {
-        return Ok(default().into_iter().collect());
-    }
-
-    let mut valid = BTreeSet::new();
-    let mut invalid = BTreeSet::new();
-
-    for game in requested {
-        match title_finder.find_one_by_name(&game) {
-            Some(found) => {
-                valid.insert(found);
-            }
-            None => {
-                invalid.insert(game);
-            }
-        }
-    }
-
-    if !invalid.is_empty() {
-        return Err(Error::CliUnrecognizedGames {
-            games: invalid.into_iter().collect(),
-        });
-    }
-
-    Ok(valid.into_iter().collect())
+    title_finder
+        .evaluate_games(default, requested)
+        .map_err(|games| Error::CliUnrecognizedGames { games })
 }
 
 #[cfg(test)]
